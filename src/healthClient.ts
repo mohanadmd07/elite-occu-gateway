@@ -1,4 +1,5 @@
 import type { CheckResponsePayload } from '../functions/api/check';
+import type { OpsStatusPayload } from '../functions/api/ops-status';
 
 export type GatewayPhase =
   | 'checking'
@@ -48,7 +49,7 @@ export function resolvePhaseFromCheck(
     return {
       phase: autoRedirectEnabled ? 'redirecting_primary' : 'paused',
       targetUrl: verdict.primary.url,
-      delayMs: 450,
+      delayMs: 5000,
     };
   }
 
@@ -56,7 +57,7 @@ export function resolvePhaseFromCheck(
     return {
       phase: autoRedirectEnabled ? 'redirecting_mirror' : 'paused',
       targetUrl: verdict.mirror.url,
-      delayMs: 6000,
+      delayMs: 5000,
     };
   }
 
@@ -80,4 +81,19 @@ export async function fetchGatewayStatus(fresh: boolean = false): Promise<CheckR
   }
 
   return (await res.json()) as CheckResponsePayload;
+}
+
+export async function fetchOpsStatus(fresh: boolean = false): Promise<OpsStatusPayload | null> {
+  try {
+    const endpoint = fresh ? '/api/ops-status?fresh=1' : '/api/ops-status';
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as OpsStatusPayload;
+  } catch {
+    return null;
+  }
 }

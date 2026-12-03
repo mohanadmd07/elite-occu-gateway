@@ -1,4 +1,5 @@
 import type { CheckResponsePayload, NodeProbeResult } from '../functions/api/check';
+import type { OpsStatusPayload, SanitizedCronStatus } from '../functions/api/ops-status';
 import type { GatewayPhase } from './healthClient';
 import type { SolarSnapshot } from './solar';
 import type { ThemeMode } from './theme';
@@ -6,6 +7,8 @@ import type { ThemeMode } from './theme';
 export interface RenderState {
   phase: GatewayPhase;
   verdict: CheckResponsePayload | null;
+  opsStatus?: OpsStatusPayload | null;
+  opsLoading?: boolean;
   solar: SolarSnapshot;
   themeMode: ThemeMode;
   isDark: boolean;
@@ -36,6 +39,7 @@ interface MountedRefs {
   statusActions: HTMLElement;
   primaryRow: RowRefs;
   mirrorRow: RowRefs;
+  opsSection: HTMLElement;
   checkedMeta: HTMLElement;
   utilityRecheckBtn: HTMLButtonElement;
   detailsPanel: HTMLDetailsElement;
@@ -167,22 +171,25 @@ function getHeaderCopy(state: RenderState): {
         alertType: 'none',
         alertText: '',
       };
-    case 'redirecting_primary':
+    case 'redirecting_primary': {
+      const sec = Math.max(0, state.redirectCountdownSec);
+      const fraction = sec > 0 ? Math.max(0, Math.min(1, (5 - sec) / 5)) : null;
       return {
         indicatorClass: 'is-ok',
-        heading: 'Primary server is ready',
-        copy: 'Opening the main occupancy dashboard now.',
+        heading: sec > 0 ? `Opening primary server in ${sec}s` : 'Primary server is ready',
+        copy: 'Opening the main occupancy workspace. Click Stay on this page to review sync and cron status.',
         showProgress: true,
-        progressFraction: null,
+        progressFraction: fraction,
         showStayBtn: true,
         showOpenBackupBtn: false,
         showPrimaryRecheckBtn: false,
         alertType: 'none',
         alertText: '',
       };
+    }
     case 'redirecting_mirror': {
       const sec = Math.max(0, state.redirectCountdownSec);
-      const fraction = Math.max(0, Math.min(1, (6 - sec) / 6));
+      const fraction = Math.max(0, Math.min(1, (5 - sec) / 5));
       return {
         indicatorClass: 'is-warn',
         heading: sec > 0 ? `Switching to backup server in ${sec}s` : 'Opening backup server…',
@@ -325,6 +332,8 @@ function mountShell(root: HTMLElement, handlers: RenderHandlers): MountedRefs {
         ${buildRowMarkup('mirror', 'Backup Workspace', 'Backup')}
       </div>
 
+      <div class="ops-section" data-ref="ops-section" aria-label="Sync and Cron Status" hidden></div>
+
       <div class="utility-bar">
         <span class="checked-meta tabular-nums" data-ref="checked-meta"></span>
         <button type="button" class="btn btn-secondary" data-ref="utility-recheck"></button>
@@ -337,7 +346,7 @@ function mountShell(root: HTMLElement, handlers: RenderHandlers): MountedRefs {
     </section>
 
     <footer class="footer-note">
-      All rights reserved to Dr. Mohand El Ma'moun, Duty Manager · Elite Hospital Management Systems
+      All rights reserved to Dr. Mohand El Ma'moun - Duty manager
     </footer>
   `;
 
@@ -358,6 +367,7 @@ function mountShell(root: HTMLElement, handlers: RenderHandlers): MountedRefs {
     statusActions: root.querySelector<HTMLElement>('[data-ref="status-actions"]')!,
     primaryRow: queryRowRefs(root, 'primary', getHandlers),
     mirrorRow: queryRowRefs(root, 'mirror', getHandlers),
+    opsSection: root.querySelector<HTMLElement>('[data-ref="ops-section"]')!,
     checkedMeta: root.querySelector<HTMLElement>('[data-ref="checked-meta"]')!,
     utilityRecheckBtn: root.querySelector<HTMLButtonElement>('[data-ref="utility-recheck"]')!,
     detailsPanel: root.querySelector<HTMLDetailsElement>('[data-ref="details-panel"]')!,
@@ -448,6 +458,134 @@ function syncStatusActions(refs: MountedRefs, state: RenderState, header: Return
   }
 }
 
+function formatRelativeShort(iso?: string | null): string {
+  if (!iso) return 'Never';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (diffSec < 10) return 'Just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  const remMin = diffMin % 60;
+  return remMin > 0 ? `${diffHr}h ${remMin}m ago` : `${diffHr}h ago`;
+}
+
+function describeCronBadge(status: SanitizedCronStatus['status']): { cls: string; text: string } {
+  switch (status) {
+    case 'success':
+      return { cls: 'ok', text: 'Sent' };
+    case 'partial':
+      return { cls: 'warn', text: 'Partial' };
+    case 'skipped':
+      return { cls: '', text: 'Skipped' };
+    case 'error':
+      return { cls: 'down', text: 'Failed' };
+    default:
+      return { cls: '', text: 'Idle' };
+  }
+}
+
+function renderOpsSection(
+  container: HTMLElement,
+  opsStatus: OpsStatusPayload | null,
+  opsLoading: boolean
+): void {
+  if (!opsStatus) {
+    if (opsLoading) {
+      container.hidden = false;
+      container.innerHTML = `<p class="ops-empty-note">Loading sync and cron status...</p>`;
+    } else {
+      container.hidden = true;
+      container.innerHTML = '';
+    }
+    return;
+  }
+
+  if (!opsStatus.configured) {
+    container.hidden = true;
+    container.innerHTML = '';
+    return;
+  }
+
+  container.hidden = false;
+
+  const sync = opsStatus.sync;
+  const syncBadge = sync.paused
+    ? `<span class="ops-badge warn">Paused</span>`
+    : sync.activeRunnersCount > 0
+      ? `<span class="ops-badge ok">Active (${sync.activeRunnersCount}/${sync.maxRunners} online)</span>`
+      : `<span class="ops-badge warn">Offline (0/${sync.maxRunners})</span>`;
+
+  const lastDbSync = formatRelativeShort(sync.lastDatabaseUpdatedAt);
+  const runnersHtml =
+    sync.runners.length > 0
+      ? sync.runners
+          .map((r) => {
+            const dotCls = r.online ? 'ok' : 'down';
+            const stateText = r.online ? 'Online' : 'Offline';
+            const age = r.lastHeartbeatAt ? formatRelativeShort(r.lastHeartbeatAt) : 'No signal';
+            return `
+              <div class="ops-runner-pill">
+                <span class="status-dot ${dotCls}" aria-hidden="true"></span>
+                <strong>${escapeHtml(r.label)}</strong>
+                <span>${stateText}</span>
+                <span class="runner-age tabular-nums">${escapeHtml(age)}</span>
+              </div>
+            `;
+          })
+          .join('')
+      : `<p class="ops-empty-note">No active Python sync runners reported yet.</p>`;
+
+  const cronsHtml =
+    opsStatus.crons.length > 0
+      ? `<div class="ops-cron-table">${opsStatus.crons
+          .map((c) => {
+            const badge = describeCronBadge(c.status);
+            const timeLabel = c.lastCairoTime || (c.lastRunDate ? `Last: ${c.lastRunDate}` : 'Not run yet');
+            return `
+              <div class="ops-cron-row">
+                <div>
+                  <span class="ops-cron-name">${escapeHtml(c.name)}</span>
+                  <span class="ops-cron-sched tabular-nums">${escapeHtml(c.scheduleLabel)}</span>
+                </div>
+                <span class="ops-cron-time tabular-nums">${escapeHtml(timeLabel)}</span>
+                <span class="ops-badge ${badge.cls}">${escapeHtml(badge.text)}</span>
+              </div>
+            `;
+          })
+          .join('')}</div>`
+      : `<p class="ops-empty-note">No scheduled cron runs recorded yet.</p>`;
+
+  container.innerHTML = `
+    <div class="ops-block">
+      <div class="ops-block-header">
+        <h3 class="ops-block-title">
+          <span>Python Sync Runners</span>
+          <span class="ops-readonly-tag">Read-only</span>
+        </h3>
+        <div class="ops-block-header">
+          ${syncBadge}
+          <span class="ops-meta-text tabular-nums">Last DB sync: ${escapeHtml(lastDbSync)}</span>
+        </div>
+      </div>
+      <div class="ops-runner-list">${runnersHtml}</div>
+    </div>
+
+    <div class="ops-block">
+      <div class="ops-block-header">
+        <h3 class="ops-block-title">
+          <span>Scheduled Crons</span>
+          <span class="ops-readonly-tag">Read-only</span>
+        </h3>
+        <span class="ops-meta-text">Cairo time</span>
+      </div>
+      ${cronsHtml}
+    </div>
+  `;
+}
+
 export function renderGateway(root: HTMLElement, state: RenderState, handlers: RenderHandlers): void {
   const refs = mountedMap.get(root) || mountShell(root, handlers);
   refs.handlers = handlers;
@@ -516,6 +654,8 @@ export function renderGateway(root: HTMLElement, state: RenderState, handlers: R
     activeTarget === 'mirror',
     state.isChecking
   );
+
+  renderOpsSection(refs.opsSection, state.opsStatus || null, Boolean(state.opsLoading));
 
   const ageText = formatAge(state.verdict?.checkedAt);
   refs.checkedMeta.textContent =

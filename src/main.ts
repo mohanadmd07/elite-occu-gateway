@@ -1,6 +1,7 @@
 import './styles.css';
 import {
   fetchGatewayStatus,
+  fetchOpsStatus,
   markRedirectTimestamp,
   resolvePhaseFromCheck,
   shouldAutoRedirect,
@@ -24,6 +25,8 @@ let cooldownTimer: number | null = null;
 const state: RenderState = {
   phase: 'checking',
   verdict: null,
+  opsStatus: null,
+  opsLoading: true,
   solar,
   themeMode,
   isDark,
@@ -136,8 +139,14 @@ async function runCheck(isManual: boolean): Promise<void> {
   }
 
   try {
-    const verdict = await fetchGatewayStatus(isManual);
+    state.opsLoading = true;
+    const [verdict, opsStatus] = await Promise.all([
+      fetchGatewayStatus(isManual),
+      fetchOpsStatus(isManual),
+    ]);
     state.verdict = verdict;
+    state.opsStatus = opsStatus;
+    state.opsLoading = false;
     state.isChecking = false;
 
     const resolution = resolvePhaseFromCheck(verdict, autoRedirectEnabled);

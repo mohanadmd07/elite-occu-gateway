@@ -53,18 +53,18 @@ describe('shouldAutoRedirect', () => {
 });
 
 describe('resolvePhaseFromCheck', () => {
-  it('routes to primary with short grace delay when primary is alive', () => {
+  it('routes to primary with 5s countdown delay when primary is alive', () => {
     const res = resolvePhaseFromCheck(baseVerdict(true, true), true);
     expect(res.phase).toBe('redirecting_primary');
     expect(res.targetUrl).toBe('https://primary.example');
-    expect(res.delayMs).toBe(450);
+    expect(res.delayMs).toBe(5000);
   });
 
-  it('fails over to mirror with readable delay when primary is down', () => {
+  it('fails over to mirror with 5s countdown delay when primary is down', () => {
     const res = resolvePhaseFromCheck(baseVerdict(false, true), true);
     expect(res.phase).toBe('redirecting_mirror');
     expect(res.targetUrl).toBe('https://mirror.example');
-    expect(res.delayMs).toBe(6000);
+    expect(res.delayMs).toBe(5000);
   });
 
   it('stays paused when auto-redirect is disabled', () => {
