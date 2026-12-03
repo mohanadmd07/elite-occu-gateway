@@ -292,12 +292,11 @@ function queryRowRefs(root: HTMLElement, id: 'primary' | 'mirror', getHandlers: 
 
 function mountShell(root: HTMLElement, handlers: RenderHandlers): MountedRefs {
   root.innerHTML = `
+    <img src="/elite_logo_transparent.png" alt="" aria-hidden="true" class="gateway-watermark" />
     <section class="registry-frame">
       <header class="topbar">
         <div class="brand-lockup">
-          <div class="brand-logo-box">
-            <img src="/elite_logo.png" alt="Elite Hospital Logo" width="32" height="32" />
-          </div>
+          <img src="/elite_logo_transparent.png" alt="Elite Hospital" class="brand-logo" />
           <div class="brand-text">
             <h1 class="brand-title">Elite Hospital Occupancy Manager</h1>
             <p class="brand-subtitle">Workspace Gateway</p>

@@ -111,7 +111,21 @@ body {
   justify-content: center;
 }
 
+.gateway-watermark {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  width: 224px;
+  height: auto;
+  opacity: 0.05;
+  pointer-events: none;
+  user-select: none;
+  z-index: 0;
+}
+
 .registry-frame {
+  position: relative;
+  z-index: 1;
   width: 100%;
   max-width: 100%;
   min-width: 0;
@@ -142,24 +156,12 @@ body {
   flex: 1 1 240px;
 }
 
-.brand-logo-box {
-  width: 40px;
-  height: 40px;
-  border-radius: 6px;
-  background-color: #ffffff;
-  border: 1px solid var(--border-subtle);
-  padding: 4px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.brand-logo-box img {
-  width: 100%;
-  height: 100%;
+.brand-logo {
+  height: 36px;
+  width: auto;
   object-fit: contain;
   display: block;
+  flex-shrink: 0;
 }
 
 .brand-text {
