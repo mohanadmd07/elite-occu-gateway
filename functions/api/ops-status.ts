@@ -22,7 +22,7 @@ export interface SanitizedRunnerStatus {
 }
 
 export interface SanitizedCronStatus {
-  jobKey: 'whatsapp_morning' | 'whatsapp_night' | 'opd_purge' | 'daily_reset';
+  jobKey: 'whatsapp_morning' | 'whatsapp_night' | 'opd_purge' | 'daily_reset' | 'manual_whatsapp';
   name: string;
   scheduleLabel: string;
   lastRunDate: string | null;
@@ -136,15 +136,40 @@ export function sanitizeOpsStatusRows(
     jobKey: SanitizedCronStatus['jobKey'];
     name: string;
     scheduleLabel: string;
+    matchRun: (r: any) => boolean;
   }> = [
-    { jobKey: 'whatsapp_morning', name: 'Morning WhatsApp', scheduleLabel: '09:00 AM' },
-    { jobKey: 'whatsapp_night', name: 'Night WhatsApp', scheduleLabel: '11:50 PM' },
-    { jobKey: 'opd_purge', name: 'OPD Purge', scheduleLabel: '09:59 PM' },
-    { jobKey: 'daily_reset', name: 'Daily Reset', scheduleLabel: '11:55 PM' },
+    {
+      jobKey: 'whatsapp_morning',
+      name: 'Morning WhatsApp',
+      scheduleLabel: '09:00 AM',
+      matchRun: (r) =>
+        r?.jobKey === 'whatsapp_morning' ||
+        (r?.jobKey === 'manual_whatsapp' && String(r?.label || '').includes('9:00 AM')),
+    },
+    {
+      jobKey: 'whatsapp_night',
+      name: 'Night WhatsApp',
+      scheduleLabel: '11:50 PM',
+      matchRun: (r) =>
+        r?.jobKey === 'whatsapp_night' ||
+        (r?.jobKey === 'manual_whatsapp' && String(r?.label || '').includes('11:50 PM')),
+    },
+    {
+      jobKey: 'opd_purge',
+      name: 'OPD Purge',
+      scheduleLabel: '09:59 PM',
+      matchRun: (r) => r?.jobKey === 'opd_purge',
+    },
+    {
+      jobKey: 'daily_reset',
+      name: 'Daily Reset',
+      scheduleLabel: '11:55 PM',
+      matchRun: (r) => r?.jobKey === 'daily_reset',
+    },
   ];
 
   const crons: SanitizedCronStatus[] = cronDefs.map((def) => {
-    const latestRun = runs.find((r) => r && r.jobKey === def.jobKey);
+    const latestRun = runs.find((r) => r && def.matchRun(r));
     const statusRaw = String(latestRun?.status || '');
     const status: SanitizedCronStatus['status'] =
       statusRaw === 'success' || statusRaw === 'partial' || statusRaw === 'skipped' || statusRaw === 'error'
@@ -156,16 +181,42 @@ export function sanitizeOpsStatusRows(
       ? String(latestRun.summary).replace(/\S+@\S+\.\S+/g, '').slice(0, 90).trim()
       : 'No runs recorded yet';
 
+    const isManualMatch = latestRun?.triggerSource === 'manual_ui';
+    const cairoTimeStr = typeof latestRun?.cairoTime === 'string'
+      ? (isManualMatch ? `${latestRun.cairoTime} (Manual)` : latestRun.cairoTime)
+      : null;
+
     return {
       jobKey: def.jobKey,
       name: def.name,
       scheduleLabel: def.scheduleLabel,
       lastRunDate: lastAutoMap[def.jobKey] || null,
-      lastCairoTime: typeof latestRun?.cairoTime === 'string' ? latestRun.cairoTime : null,
+      lastCairoTime: cairoTimeStr,
       status,
       summary: safeSummary,
     };
   });
+
+  // Also show the latest custom manual WhatsApp trigger if one exists
+  const latestManualRun = runs.find((r) => r && r.jobKey === 'manual_whatsapp');
+  if (latestManualRun) {
+    const statusRaw = String(latestManualRun.status || '');
+    const status: SanitizedCronStatus['status'] =
+      statusRaw === 'success' || statusRaw === 'partial' || statusRaw === 'skipped' || statusRaw === 'error'
+        ? statusRaw
+        : 'idle';
+    crons.push({
+      jobKey: 'manual_whatsapp',
+      name: 'Last Manual Send',
+      scheduleLabel: 'On demand',
+      lastRunDate: null,
+      lastCairoTime: typeof latestManualRun.cairoTime === 'string' ? latestManualRun.cairoTime : null,
+      status,
+      summary: latestManualRun.summary
+        ? String(latestManualRun.summary).replace(/\S+@\S+\.\S+/g, '').slice(0, 90).trim()
+        : '',
+    });
+  }
 
   return {
     configured: true,
@@ -205,8 +256,9 @@ export async function fetchSanitizedOpsStatus(
     };
   }
 
-  const inFilter = OPS_PATHS.map((p) => `"${p}"`).join(',');
-  const url = `${supabaseUrl}/rest/v1/rtdb_nodes?path=in.(${encodeURIComponent(inFilter)})&select=path,data,updated_at`;
+  // PostgREST requires literal commas between in.(...) values (never encode ',' as %2C)
+  const inFilter = OPS_PATHS.map((p) => encodeURIComponent(p)).join(',');
+  const url = `${supabaseUrl}/rest/v1/rtdb_nodes?path=in.(${inFilter})&select=path,data,updated_at`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);

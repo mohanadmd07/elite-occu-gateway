@@ -12,6 +12,27 @@ describe('ops-status Cloudflare Pages Function', () => {
     expect(res.crons).toEqual([]);
   });
 
+  it('builds a valid PostgREST in.(...) query with literal commas', async () => {
+    let capturedUrl = '';
+    const mockFetch = (async (url: any) => {
+      capturedUrl = String(url);
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    await fetchSanitizedOpsStatus(
+      { SUPABASE_URL: 'https://example.supabase.co', SUPABASE_SERVICE_ROLE_KEY: 'test-key' },
+      mockFetch
+    );
+
+    expect(capturedUrl).toContain(
+      'path=in.(settings%2Fsync_runners,settings%2Fsync_control,state%2Fmetadata,state%2Fcron_monitor_history)'
+    );
+    expect(capturedUrl).not.toContain('%2C');
+  });
+
   it('sanitizes runners and cron history while stripping emails and hostnames', () => {
     const nowMs = Date.parse('2026-12-03T12:00:00.000Z');
     const payload = sanitizeOpsStatusRows(
@@ -54,6 +75,14 @@ describe('ops-status Cloudflare Pages Function', () => {
             },
             runs: [
               {
+                jobKey: 'manual_whatsapp',
+                label: 'Manual: Full 11:50 PM Bundle',
+                triggerSource: 'manual_ui',
+                status: 'success',
+                cairoTime: '2026-12-03 14:10:00',
+                summary: 'Sent 7 images',
+              },
+              {
                 jobKey: 'whatsapp_morning',
                 status: 'success',
                 cairoTime: '2026-12-03 09:00:02',
@@ -79,5 +108,13 @@ describe('ops-status Cloudflare Pages Function', () => {
     expect(morning?.status).toBe('success');
     expect(morning?.lastRunDate).toBe('2026-12-03');
     expect(morning?.lastCairoTime).toBe('2026-12-03 09:00:02');
+
+    const night = payload.crons.find((c) => c.jobKey === 'whatsapp_night');
+    expect(night?.status).toBe('success');
+    expect(night?.lastCairoTime).toBe('2026-12-03 14:10:00 (Manual)');
+
+    const manualRow = payload.crons.find((c) => c.jobKey === 'manual_whatsapp');
+    expect(manualRow?.status).toBe('success');
+    expect(manualRow?.lastCairoTime).toBe('2026-12-03 14:10:00');
   });
 });
