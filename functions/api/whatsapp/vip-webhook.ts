@@ -315,16 +315,52 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
   const vipGroupId = (context.env?.GREEN_API_VIP_GROUP_ID || DEFAULT_VIP_GROUP_ID).trim();
   const forwardWebhookUrl = resolveForwardWebhookUrl(context.env || {});
   const cached = await readCachedState();
+
+  let lastMessageTimestamp = cached?.lastMessageTimestamp ?? null;
+  let lastMessageId = cached?.lastMessageId ?? null;
+  let servedBy = cached?.servedBy ?? null;
+
+  // If edge cache on this Cloudflare PoP is empty, read authoritative state from Primary -> Mirror
+  if (!lastMessageTimestamp) {
+    const primaryUrl = normalizeBaseUrl(context.env?.PRIMARY_URL, DEFAULT_PRIMARY_URL);
+    const mirrorUrl = normalizeBaseUrl(context.env?.MIRROR_URL, DEFAULT_MIRROR_URL);
+    for (const [label, base] of [
+      ['primary', primaryUrl],
+      ['mirror', mirrorUrl],
+    ] as const) {
+      try {
+        const res = await fetch(`${base}/api/vip-cases/auto-added`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            lastMessageTimestamp?: string | null;
+            lastMessageId?: string | null;
+          };
+          if (data?.lastMessageTimestamp) {
+            lastMessageTimestamp = data.lastMessageTimestamp;
+            lastMessageId = data.lastMessageId ?? null;
+            servedBy = label;
+          }
+          break;
+        }
+      } catch {
+        // Try next node
+      }
+    }
+  }
+
   return new Response(
     JSON.stringify({
       ok: true,
       service: 'whatsapp-vip-webhook-gateway',
       vipGroupId,
       forwardWebhookUrl: forwardWebhookUrl || null,
-      lastMessageTimestamp: cached?.lastMessageTimestamp ?? null,
-      lastMessageCairoTime: cached?.lastMessageCairoTime ?? null,
-      lastMessageId: cached?.lastMessageId ?? null,
-      servedBy: cached?.servedBy ?? null,
+      lastMessageTimestamp,
+      lastMessageCairoTime: lastMessageTimestamp ? formatCairoTimestamp(lastMessageTimestamp) : null,
+      lastMessageId,
+      servedBy,
     }),
     {
       status: 200,

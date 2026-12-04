@@ -557,6 +557,14 @@ function renderOpsSection(
           .join('')}</div>`
       : `<p class="ops-empty-note">No scheduled cron runs recorded yet.</p>`;
 
+  const vipLastMsg = opsStatus.vipMonitor?.lastMessageTimestamp
+    ? formatRelativeShort(opsStatus.vipMonitor.lastMessageTimestamp)
+    : 'None yet';
+  const vipAutoCount = opsStatus.vipMonitor?.autoAddedTodayCount ?? 0;
+  const vipBadge = opsStatus.vipMonitor?.lastMessageTimestamp
+    ? `<span class="ops-badge ok">Active · ${vipAutoCount} VIP today</span>`
+    : `<span class="ops-badge idle">Listening</span>`;
+
   container.innerHTML = `
     <div class="ops-block">
       <div class="ops-block-header">
@@ -570,6 +578,19 @@ function renderOpsSection(
         </div>
       </div>
       <div class="ops-runner-list">${runnersHtml}</div>
+    </div>
+
+    <div class="ops-block">
+      <div class="ops-block-header">
+        <h3 class="ops-block-title">
+          <span>WhatsApp VIP Group Monitor</span>
+          <span class="ops-readonly-tag">Read-only</span>
+        </h3>
+        <div class="ops-block-header">
+          ${vipBadge}
+          <span class="ops-meta-text tabular-nums">Last VIP msg: ${escapeHtml(vipLastMsg)}</span>
+        </div>
+      </div>
     </div>
 
     <div class="ops-block">

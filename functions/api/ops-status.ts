@@ -43,6 +43,11 @@ export interface OpsStatusPayload {
     runners: SanitizedRunnerStatus[];
   };
   crons: SanitizedCronStatus[];
+  vipMonitor?: {
+    lastMessageTimestamp: string | null;
+    autoAddedTodayCount: number;
+    dayKey: string | null;
+  };
 }
 
 const RUNNER_ONLINE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes (heartbeat runs every 60s)
@@ -51,6 +56,7 @@ const OPS_PATHS = [
   'settings/sync_control',
   'state/metadata',
   'state/cron_monitor_history',
+  'settings/auto_vip_state',
 ];
 
 function isRunnerOnline(lastHeartbeatAt?: string | null, nowMs: number = Date.now()): boolean {
@@ -218,6 +224,14 @@ export function sanitizeOpsStatusRows(
     });
   }
 
+  const vipNode = byPath.get('settings/auto_vip_state')?.data || null;
+  const vipMonitor = {
+    lastMessageTimestamp:
+      typeof vipNode?.lastMessageTimestamp === 'string' ? vipNode.lastMessageTimestamp : null,
+    autoAddedTodayCount: Array.isArray(vipNode?.autoAddedToday) ? vipNode.autoAddedToday.length : 0,
+    dayKey: typeof vipNode?.dayKey === 'string' ? vipNode.dayKey : null,
+  };
+
   return {
     configured: true,
     checkedAt: new Date(nowMs).toISOString(),
@@ -230,6 +244,7 @@ export function sanitizeOpsStatusRows(
       runners,
     },
     crons,
+    vipMonitor,
   };
 }
 
