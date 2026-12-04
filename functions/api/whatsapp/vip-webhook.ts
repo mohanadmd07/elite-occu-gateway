@@ -2,6 +2,7 @@ export interface Env {
   PRIMARY_URL?: string;
   MIRROR_URL?: string;
   GREEN_API_VIP_GROUP_ID?: string;
+  FORWARD_WEBHOOK_URL?: string;
 }
 
 interface PagesEventContext<E = unknown> {
@@ -17,6 +18,8 @@ type PagesFunction<E = unknown> = (
 const DEFAULT_PRIMARY_URL = 'https://elite-occu.vercel.app';
 const DEFAULT_MIRROR_URL = 'https://elite-occu-mirror.vercel.app';
 export const DEFAULT_VIP_GROUP_ID = '120363024373522952@g.us';
+export const DEFAULT_FORWARD_WEBHOOK_URL =
+  'https://elite-doctor-checkin-rev.vercel.app/api/whatsapp/webhook';
 
 interface VipGatewayState {
   vipGroupId: string;
@@ -95,6 +98,53 @@ async function writeCachedState(state: VipGatewayState): Promise<void> {
   }
 }
 
+function resolveForwardWebhookUrl(env: Env): string {
+  if (env && typeof env.FORWARD_WEBHOOK_URL === 'string') {
+    const cleaned = env.FORWARD_WEBHOOK_URL.trim();
+    if (cleaned.toLowerCase() === 'none' || cleaned.toLowerCase() === 'off') return '';
+    return cleaned;
+  }
+  return DEFAULT_FORWARD_WEBHOOK_URL;
+}
+
+async function forwardToExistingWebhook(
+  forwardUrl: string,
+  rawBody: string,
+  request: Request,
+  fetchImpl: typeof fetch
+): Promise<{ ok: boolean; status: number; bodyText: string; contentType: string }> {
+  const headers: Record<string, string> = {
+    'Content-Type': request.headers.get('content-type') || 'application/json',
+    'x-vip-gateway-fanout': '1',
+  };
+  const authHeader = request.headers.get('authorization');
+  if (authHeader) headers['authorization'] = authHeader;
+
+  try {
+    const res = await fetchImpl(forwardUrl, {
+      method: 'POST',
+      headers,
+      body: rawBody,
+    });
+    const bodyText = await res.text().catch(() => '');
+    return {
+      ok: res.ok,
+      status: res.status,
+      bodyText,
+      contentType: res.headers.get('Content-Type') || 'application/json',
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[VIP Gateway] Fan-out forward to ${forwardUrl} failed: ${msg}`);
+    return {
+      ok: false,
+      status: 502,
+      bodyText: JSON.stringify({ ok: false, error: msg }),
+      contentType: 'application/json',
+    };
+  }
+}
+
 export async function handleVipWebhookPost(
   request: Request,
   env: Env,
@@ -102,29 +152,54 @@ export async function handleVipWebhookPost(
   waitUntil?: (p: Promise<unknown>) => void
 ): Promise<Response> {
   const vipGroupId = (env?.GREEN_API_VIP_GROUP_ID || DEFAULT_VIP_GROUP_ID).trim();
+  const forwardWebhookUrl = resolveForwardWebhookUrl(env);
   const rawBody = await request.text();
+
+  // Always fan-out a copy of EVERY incoming Green API webhook to the existing app (e.g. elite-doctor-checkin-rev)
+  const existingAppPromise = forwardWebhookUrl
+    ? forwardToExistingWebhook(forwardWebhookUrl, rawBody, request, fetchImpl)
+    : Promise.resolve(null);
 
   let parsed: any = null;
   try {
     parsed = JSON.parse(rawBody);
   } catch {
-    return new Response(JSON.stringify({ ok: false, ignored: true, reason: 'invalid_json' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    const existingRes = await existingAppPromise;
+    return new Response(
+      existingRes?.bodyText || JSON.stringify({ ok: false, ignored: true, reason: 'invalid_json' }),
+      {
+        status: existingRes ? existingRes.status : 200,
+        headers: {
+          'Content-Type': existingRes?.contentType || 'application/json',
+          'x-vip-forwarded-existing': forwardWebhookUrl ? String(Boolean(existingRes?.ok)) : 'disabled',
+        },
+      }
+    );
   }
 
   const chatId = String(parsed?.senderData?.chatId || '').trim();
   const typeWebhook = String(parsed?.typeWebhook || '').trim();
 
-  // Pre-filter in <1ms: ignore every chat/group except the configured VIP group
+  // Pre-filter: ignore every chat/group except the configured VIP group (never wake Hospital Occupancy Manager)
   if (
     chatId !== vipGroupId ||
     (typeWebhook && typeWebhook !== 'incomingMessageReceived' && typeWebhook !== 'outgoingMessageReceived')
   ) {
+    const existingRes = await existingAppPromise;
     return new Response(
-      JSON.stringify({ ok: true, ignored: true, reason: 'non_vip_group_or_event' }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
+      JSON.stringify({
+        ok: true,
+        ignored: true,
+        reason: 'non_vip_group_or_event',
+        forwardedToExisting: forwardWebhookUrl ? Boolean(existingRes?.ok) : false,
+      }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-vip-forwarded-existing': forwardWebhookUrl ? String(Boolean(existingRes?.ok)) : 'disabled',
+        },
+      }
     );
   }
 
@@ -158,56 +233,78 @@ export async function handleVipWebhookPost(
     return p;
   };
 
-  // 1. Forward to Primary first
-  try {
-    const primaryRes = await fetchImpl(`${primaryUrl}/api/whatsapp/vip-group-webhook`, {
-      method: 'POST',
-      headers: forwardHeaders,
-      body: rawBody,
-    });
-    if (primaryRes.ok) {
-      await persistState('primary');
-      return new Response(await primaryRes.text(), {
-        status: primaryRes.status,
-        headers: {
-          'Content-Type': primaryRes.headers.get('Content-Type') || 'application/json',
-          'x-vip-served-by': 'primary',
-          'x-vip-last-message-timestamp': messageTimestampIso,
-        },
+  const forwardToHospital = async (): Promise<{
+    ok: boolean;
+    status: number;
+    bodyText: string;
+    contentType: string;
+    servedBy: 'primary' | 'mirror' | 'none';
+  }> => {
+    // 1. Forward to Primary first
+    try {
+      const primaryRes = await fetchImpl(`${primaryUrl}/api/whatsapp/vip-group-webhook`, {
+        method: 'POST',
+        headers: forwardHeaders,
+        body: rawBody,
       });
+      if (primaryRes.ok) {
+        await persistState('primary');
+        return {
+          ok: true,
+          status: primaryRes.status,
+          bodyText: await primaryRes.text(),
+          contentType: primaryRes.headers.get('Content-Type') || 'application/json',
+          servedBy: 'primary',
+        };
+      }
+      console.warn(`[VIP Gateway] Primary returned HTTP ${primaryRes.status}, failing over to mirror...`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[VIP Gateway] Primary unreachable (${msg}), failing over to mirror...`);
     }
-    console.warn(`[VIP Gateway] Primary returned HTTP ${primaryRes.status}, failing over to mirror...`);
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[VIP Gateway] Primary unreachable (${msg}), failing over to mirror...`);
-  }
 
-  // 2. Fail over to Mirror
-  try {
-    const mirrorRes = await fetchImpl(`${mirrorUrl}/api/whatsapp/vip-group-webhook`, {
-      method: 'POST',
-      headers: forwardHeaders,
-      body: rawBody,
-    });
-    if (mirrorRes.ok) {
-      await persistState('mirror');
+    // 2. Fail over to Mirror
+    try {
+      const mirrorRes = await fetchImpl(`${mirrorUrl}/api/whatsapp/vip-group-webhook`, {
+        method: 'POST',
+        headers: forwardHeaders,
+        body: rawBody,
+      });
+      if (mirrorRes.ok) {
+        await persistState('mirror');
+      }
+      return {
+        ok: mirrorRes.ok,
+        status: mirrorRes.status,
+        bodyText: await mirrorRes.text(),
+        contentType: mirrorRes.headers.get('Content-Type') || 'application/json',
+        servedBy: 'mirror',
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[VIP Gateway] Both primary and mirror failed: ${msg}`);
+      return {
+        ok: false,
+        status: 502,
+        bodyText: JSON.stringify({ ok: false, error: 'Both primary and mirror nodes are unreachable.' }),
+        contentType: 'application/json',
+        servedBy: 'none',
+      };
     }
-    return new Response(await mirrorRes.text(), {
-      status: mirrorRes.status,
-      headers: {
-        'Content-Type': mirrorRes.headers.get('Content-Type') || 'application/json',
-        'x-vip-served-by': 'mirror',
-        'x-vip-last-message-timestamp': messageTimestampIso,
-      },
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[VIP Gateway] Both primary and mirror failed: ${msg}`);
-    return new Response(
-      JSON.stringify({ ok: false, error: 'Both primary and mirror nodes are unreachable.' }),
-      { status: 502, headers: { 'Content-Type': 'application/json' } }
-    );
-  }
+  };
+
+  // Run Hospital VIP detection and existing app webhook in parallel — independent failure isolation
+  const [hospitalRes, existingRes] = await Promise.all([forwardToHospital(), existingAppPromise]);
+
+  return new Response(hospitalRes.bodyText, {
+    status: hospitalRes.ok ? hospitalRes.status : existingRes?.ok ? 200 : hospitalRes.status,
+    headers: {
+      'Content-Type': hospitalRes.contentType,
+      'x-vip-served-by': hospitalRes.servedBy,
+      'x-vip-last-message-timestamp': messageTimestampIso,
+      'x-vip-forwarded-existing': forwardWebhookUrl ? String(Boolean(existingRes?.ok)) : 'disabled',
+    },
+  });
 }
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
@@ -216,12 +313,14 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
 
 export const onRequestGet: PagesFunction<Env> = async (context) => {
   const vipGroupId = (context.env?.GREEN_API_VIP_GROUP_ID || DEFAULT_VIP_GROUP_ID).trim();
+  const forwardWebhookUrl = resolveForwardWebhookUrl(context.env || {});
   const cached = await readCachedState();
   return new Response(
     JSON.stringify({
       ok: true,
       service: 'whatsapp-vip-webhook-gateway',
       vipGroupId,
+      forwardWebhookUrl: forwardWebhookUrl || null,
       lastMessageTimestamp: cached?.lastMessageTimestamp ?? null,
       lastMessageCairoTime: cached?.lastMessageCairoTime ?? null,
       lastMessageId: cached?.lastMessageId ?? null,
