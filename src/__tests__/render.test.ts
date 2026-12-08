@@ -115,4 +115,38 @@ describe('renderGateway', () => {
     expect(root.querySelector('.registry-frame')?.hasAttribute('aria-live')).toBe(false);
     expect(root.querySelector('.status-section')?.getAttribute('aria-live')).toBe('polite');
   });
+
+  it('renders WhatsApp DAMA Monitor with DAMA Cases detected count and paused badge', () => {
+    const root = document.createElement('div');
+    renderGateway(
+      root,
+      makeState({
+        opsStatus: {
+          configured: true,
+          checkedAt: new Date().toISOString(),
+          fromCache: false,
+          sync: {
+            paused: false,
+            activeRunnersCount: 1,
+            maxRunners: 3,
+            lastDatabaseUpdatedAt: null,
+            runners: [],
+          },
+          crons: [],
+          damaMonitor: {
+            detectedTodayCount: 4,
+            paused: true,
+            damaDate: '2026-12-07',
+            updatedAt: null,
+          },
+        },
+      }),
+      makeHandlers()
+    );
+
+    const opsText = root.querySelector('[data-ref="ops-section"]')?.textContent || '';
+    expect(opsText).toContain('WhatsApp DAMA Monitor');
+    expect(opsText).toContain('DAMA Cases detected: 4');
+    expect(opsText).toContain('Paused');
+  });
 });

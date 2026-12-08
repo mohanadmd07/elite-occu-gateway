@@ -48,6 +48,12 @@ export interface OpsStatusPayload {
     autoAddedTodayCount: number;
     dayKey: string | null;
   };
+  damaMonitor?: {
+    detectedTodayCount: number;
+    paused: boolean;
+    damaDate: string | null;
+    updatedAt: string | null;
+  };
 }
 
 const RUNNER_ONLINE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes (heartbeat runs every 60s)
@@ -57,7 +63,33 @@ const OPS_PATHS = [
   'state/metadata',
   'state/cron_monitor_history',
   'settings/auto_vip_state',
+  'state/dama_cases',
 ];
+
+function getCairoActiveDamaDate(nowMs: number): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Cairo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(nowMs));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+    const y = Number(get('year'));
+    const m = Number(get('month'));
+    const d = Number(get('day'));
+    const hh = Number(get('hour')) % 24;
+    const mm = Number(get('minute'));
+    const baseUtc = Date.UTC(y, m - 1, d);
+    const targetUtc = hh === 23 && mm >= 59 ? baseUtc + 86_400_000 : baseUtc;
+    return new Date(targetUtc).toISOString().slice(0, 10);
+  } catch {
+    return new Date(nowMs).toISOString().slice(0, 10);
+  }
+}
 
 function isRunnerOnline(lastHeartbeatAt?: string | null, nowMs: number = Date.now()): boolean {
   if (!lastHeartbeatAt) return false;
@@ -232,6 +264,22 @@ export function sanitizeOpsStatusRows(
     dayKey: typeof vipNode?.dayKey === 'string' ? vipNode.dayKey : null,
   };
 
+  const damaRow = byPath.get('state/dama_cases');
+  const damaNode = damaRow?.data || null;
+  const activeCairoDate = getCairoActiveDamaDate(nowMs);
+  const storedDamaDate = typeof damaNode?.damaDate === 'string' ? damaNode.damaDate.trim() : null;
+  const isDamaDateCurrent = Boolean(storedDamaDate && storedDamaDate >= activeCairoDate);
+  const damaMonitor = {
+    detectedTodayCount:
+      isDamaDateCurrent && Array.isArray(damaNode?.items) ? damaNode.items.length : 0,
+    paused: Boolean(damaNode?.paused),
+    damaDate: storedDamaDate,
+    updatedAt:
+      (typeof damaNode?.updatedAt === 'string' && damaNode.updatedAt) ||
+      (typeof damaRow?.updated_at === 'string' && damaRow.updated_at) ||
+      null,
+  };
+
   return {
     configured: true,
     checkedAt: new Date(nowMs).toISOString(),
@@ -245,6 +293,7 @@ export function sanitizeOpsStatusRows(
     },
     crons,
     vipMonitor,
+    damaMonitor,
   };
 }
 
