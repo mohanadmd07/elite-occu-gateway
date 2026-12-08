@@ -2,6 +2,7 @@ export interface Env {
   PRIMARY_URL?: string;
   MIRROR_URL?: string;
   GREEN_API_VIP_GROUP_ID?: string;
+  GREEN_API_DAMA_SOURCE_GROUP_ID?: string;
   FORWARD_WEBHOOK_URL?: string;
 }
 
@@ -18,6 +19,7 @@ type PagesFunction<E = unknown> = (
 const DEFAULT_PRIMARY_URL = 'https://elite-occu.vercel.app';
 const DEFAULT_MIRROR_URL = 'https://elite-occu-mirror.vercel.app';
 export const DEFAULT_VIP_GROUP_ID = '120363024373522952@g.us';
+export const DEFAULT_DAMA_GROUP_ID = '120363274775960804@g.us';
 export const DEFAULT_FORWARD_WEBHOOK_URL =
   'https://elite-doctor-checkin-rev.vercel.app/api/whatsapp/webhook';
 
@@ -152,6 +154,7 @@ export async function handleVipWebhookPost(
   waitUntil?: (p: Promise<unknown>) => void
 ): Promise<Response> {
   const vipGroupId = (env?.GREEN_API_VIP_GROUP_ID || DEFAULT_VIP_GROUP_ID).trim();
+  const damaGroupId = (env?.GREEN_API_DAMA_SOURCE_GROUP_ID || DEFAULT_DAMA_GROUP_ID).trim();
   const forwardWebhookUrl = resolveForwardWebhookUrl(env);
   const rawBody = await request.text();
 
@@ -177,12 +180,14 @@ export async function handleVipWebhookPost(
     );
   }
 
-  const chatId = String(parsed?.senderData?.chatId || '').trim();
+  const chatId = String(parsed?.senderData?.chatId || parsed?.chatId || '').trim();
   const typeWebhook = String(parsed?.typeWebhook || '').trim();
+  const isVipGroup = Boolean(vipGroupId) && chatId === vipGroupId;
+  const isDamaGroup = Boolean(damaGroupId) && chatId === damaGroupId;
 
-  // Pre-filter: ignore every chat/group except the configured VIP group (never wake Hospital Occupancy Manager)
+  // Pre-filter: ignore every chat/group except the configured VIP or DAMA group (never wake Hospital Occupancy Manager)
   if (
-    chatId !== vipGroupId ||
+    (!isVipGroup && !isDamaGroup) ||
     (typeWebhook && typeWebhook !== 'incomingMessageReceived' && typeWebhook !== 'outgoingMessageReceived')
   ) {
     const existingRes = await existingAppPromise;
@@ -220,6 +225,7 @@ export async function handleVipWebhookPost(
   if (secretHeader) forwardHeaders['x-green-api-webhook-secret'] = secretHeader;
 
   const persistState = (servedBy: 'primary' | 'mirror') => {
+    if (!isVipGroup) return Promise.resolve();
     const state: VipGatewayState = {
       vipGroupId,
       lastMessageTimestamp: messageTimestampIso,
@@ -301,6 +307,7 @@ export async function handleVipWebhookPost(
     headers: {
       'Content-Type': hospitalRes.contentType,
       'x-vip-served-by': hospitalRes.servedBy,
+      'x-webhook-channel': isDamaGroup ? 'dama' : 'vip',
       'x-vip-last-message-timestamp': messageTimestampIso,
       'x-vip-forwarded-existing': forwardWebhookUrl ? String(Boolean(existingRes?.ok)) : 'disabled',
     },
@@ -313,6 +320,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
 
 export const onRequestGet: PagesFunction<Env> = async (context) => {
   const vipGroupId = (context.env?.GREEN_API_VIP_GROUP_ID || DEFAULT_VIP_GROUP_ID).trim();
+  const damaGroupId = (context.env?.GREEN_API_DAMA_SOURCE_GROUP_ID || DEFAULT_DAMA_GROUP_ID).trim();
   const forwardWebhookUrl = resolveForwardWebhookUrl(context.env || {});
   const cached = await readCachedState();
 
@@ -356,6 +364,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
       ok: true,
       service: 'whatsapp-vip-webhook-gateway',
       vipGroupId,
+      damaGroupId,
       forwardWebhookUrl: forwardWebhookUrl || null,
       lastMessageTimestamp,
       lastMessageCairoTime: lastMessageTimestamp ? formatCairoTimestamp(lastMessageTimestamp) : null,

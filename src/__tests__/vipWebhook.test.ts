@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   DEFAULT_VIP_GROUP_ID,
+  DEFAULT_DAMA_GROUP_ID,
   DEFAULT_FORWARD_WEBHOOK_URL,
   handleVipWebhookPost,
   onRequestGet,
@@ -147,7 +148,44 @@ describe('WhatsApp VIP Group Webhook Gateway Proxy (with Fan-Out Splitter)', () 
     expect(res.headers.get('x-vip-forwarded-existing')).toBe('false');
   });
 
-  it('exposes vipGroupId, forwardWebhookUrl, and lastMessageTimestamp on GET', async () => {
+  it('fans out DAMA group messages to BOTH Hospital Occupancy Manager Primary and elite-doctor-checkin-rev', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: true, channel: 'dama', addedCount: 1 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    const req = new Request('https://elite-occu-gateway.pages.dev/api/whatsapp/vip-webhook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'DAMA-MSG-1',
+        timestamp: 1796665624,
+        senderData: { chatId: DEFAULT_DAMA_GROUP_ID },
+        messageData: {
+          textMessageData: {
+            textMessage: 'Type: Request\nCategory: Dama\nGroup: Dama Financial\nPatient Name: يحيى تامر محمد خليفه',
+          },
+        },
+      }),
+    });
+
+    const res = await handleVipWebhookPost(req, env, fetchMock as unknown as typeof fetch);
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-vip-served-by')).toBe('primary');
+    expect(res.headers.get('x-webhook-channel')).toBe('dama');
+    expect(res.headers.get('x-vip-forwarded-existing')).toBe('true');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const urls = fetchMock.mock.calls.map((c) => c[0]);
+    expect(urls).toContain(DEFAULT_FORWARD_WEBHOOK_URL);
+    expect(urls).toContain('https://elite-occu.vercel.app/api/whatsapp/vip-group-webhook');
+  });
+
+  it('exposes vipGroupId, damaGroupId, forwardWebhookUrl, and lastMessageTimestamp on GET', async () => {
     const res = await onRequestGet({
       request: new Request('https://elite-occu-gateway.pages.dev/api/whatsapp/vip-webhook'),
       env,
@@ -159,6 +197,7 @@ describe('WhatsApp VIP Group Webhook Gateway Proxy (with Fan-Out Splitter)', () 
       ok: true,
       service: 'whatsapp-vip-webhook-gateway',
       vipGroupId: DEFAULT_VIP_GROUP_ID,
+      damaGroupId: DEFAULT_DAMA_GROUP_ID,
       forwardWebhookUrl: DEFAULT_FORWARD_WEBHOOK_URL,
     });
     expect('lastMessageTimestamp' in body).toBe(true);
