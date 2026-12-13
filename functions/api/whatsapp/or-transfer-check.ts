@@ -1,0 +1,750 @@
+/**
+ * Cloudflare Pages Function — https://elite-occu-gateway.pages.dev/api/whatsapp/or-transfer-check
+ *
+ * - Runs directly on the already-deployed elite-occu-gateway Cloudflare Pages project (ZERO Vercel invocations).
+ * - Fast-path: checks only state/occupancy.updated_at (~40 B) and exits immediately if unchanged.
+ * - Detects patients moving from OR / "Operation Room" / Recovery / PACU to ANY non-OR, non-companion room
+ *   (Ordinary Rooms, SICU, ICU, CCU, PICU, NICU, Day Case, Room 323, ER, Well-Baby, etc.).
+ * - Shares dual-key rolling 24h deduplication (mrn: + name:) in Supabase state/metadata.orTransferNotifiedAt
+ *   so Cloudflare Gateway, BI Bridge, and Vercel never send duplicate messages.
+ * - Respects state/metadata.orTransferAutomationPaused toggled from the "OR to Room" UI tab.
+ * - Appends processed transfers to state/metadata.orToRoomTransfers so the UI tab & refined Excel stay live.
+ */
+
+export interface OrTransferCheckEnv {
+  SUPABASE_URL?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  GREEN_API_INSTANCE_ID?: string;
+  GREEN_API_TOKEN?: string;
+  GREEN_API_GROUP_IDS?: string;
+  GREEN_API_OR_TRANSFER_GROUP_IDS?: string;
+  OR_TRANSFER_WHATSAPP_ENABLED?: string;
+  OR_TRANSFER_WHATSAPP_DRY_RUN?: string;
+  OR_TRANSFER_CRON_SECRET?: string;
+  CRON_SECRET?: string;
+}
+
+interface PagesEventContext<E = unknown> {
+  request: Request;
+  env: E;
+  waitUntil: (promise: Promise<unknown>) => void;
+}
+
+type PagesFunction<E = unknown> = (
+  context: PagesEventContext<E>,
+) => Response | Promise<Response>;
+
+export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
+
+export interface OrSightingEntry {
+  name: string;
+  mrn: string;
+  orRoom: string;
+  seenAt: number;
+  physician?: string;
+  contractor?: string;
+}
+
+export interface OrTransferCandidate {
+  name: string;
+  mrn: string;
+  fromRoom: string;
+  toRoom: string;
+  roomType: OrTransferRoomType;
+  physician: string;
+  contractor: string;
+}
+
+export interface OrTransferLogEntry extends OrTransferCandidate {
+  id: string;
+  transferTime: string;
+  source: 'cloudflare';
+  status: 'sent' | 'paused' | 'dry_run';
+}
+
+export interface OrTransferRunSummary {
+  skipped: boolean;
+  reason?: string;
+  sentTransfers: number;
+  suppressedTransfers: number;
+  sightingsCount: number;
+  occupancyUpdatedAt: string | null;
+}
+
+export const ROLLING_DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+let lastProcessedOccUpdatedAtInIsolate = '';
+
+export function resetIsolateCacheForTests(): void {
+  lastProcessedOccUpdatedAtInIsolate = '';
+}
+
+export function cleanRoomStr(room?: unknown): string {
+  return String(room ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase();
+}
+
+export function isOperatingRoomBed(bed?: string | null): boolean {
+  const b = String(bed || '').trim().toLowerCase();
+  if (!b) return false;
+  return (
+    ['or', 'o.r', 'or1', 'or2', 'or3', 'or4', 'or5', 'or6', 'عمليات', 'غرفة عمليات'].includes(b) ||
+    b.startsWith('or-') ||
+    b.startsWith('or ') ||
+    b.startsWith('or -')
+  );
+}
+
+export function isOrOrRecoveryBed(bed?: string | null): boolean {
+  const raw = String(bed || '').trim();
+  if (!raw) return false;
+  if (isOperatingRoomBed(raw)) return true;
+  const low = raw.toLowerCase();
+  return (
+    low.includes('operation room') ||
+    low.includes('recovery') ||
+    low.includes('pacu') ||
+    low.includes('إفاقة') ||
+    low.includes('افاقة') ||
+    low.includes('افاقه') ||
+    low.includes('إفاقه')
+  );
+}
+
+export function isCompanionBed(bed?: string | null): boolean {
+  const low = String(bed || '').trim().toLowerCase();
+  if (!low) return false;
+  return (
+    low.includes('companion') ||
+    low.includes('مرافق') ||
+    low.includes('comp ') ||
+    low.endsWith(' comp') ||
+    low.includes('(comp)')
+  );
+}
+
+export function classifyOrDestinationRoom(room?: string | null): OrTransferRoomType {
+  const r = String(room || '').trim().toUpperCase();
+  if (!r) return 'Ordinary Room';
+  if (
+    r.includes('ICU') ||
+    r.includes('CCU') ||
+    r.includes('NICU') ||
+    r.includes('PICU') ||
+    r.includes('SICU') ||
+    r.includes('عناية') ||
+    r.includes('عنايه') ||
+    r.includes('حضانة') ||
+    r.includes('حضانه')
+  ) {
+    return 'ICU';
+  }
+  return 'Ordinary Room';
+}
+
+function normalizeRoomForKey(room?: string | null): string {
+  return String(room || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(room|غرفة|غرفه|سرير|bed)\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeNameForKey(name?: string | null): string {
+  return String(name || '')
+    .trim()
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function cleanMrnDigits(mrn?: string | null): string {
+  const raw = String(mrn || '').trim();
+  if (!raw || /^unknown-/i.test(raw)) return '';
+  const digits = raw.replace(/\D+/g, '').replace(/^0+/, '');
+  if (!digits || digits === '65765') return '';
+  return digits;
+}
+
+export function buildOrTransferDedupKeys(candidate: {
+  mrn?: string | null;
+  name?: string | null;
+  toRoom?: string | null;
+}): string[] {
+  const normRoom = normalizeRoomForKey(candidate.toRoom);
+  if (!normRoom) return [];
+  const keys: string[] = [];
+  const mrnDigits = cleanMrnDigits(candidate.mrn);
+  if (mrnDigits) keys.push(`mrn:${mrnDigits}->room:${normRoom}`);
+  const normName = normalizeNameForKey(candidate.name);
+  if (normName) keys.push(`name:${normName}->room:${normRoom}`);
+  return Array.from(new Set(keys));
+}
+
+export function pruneRollingDedupMap(
+  rawMap: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = ROLLING_DEDUP_TTL_MS,
+): Record<string, number> {
+  const cutoff = nowMs - Math.max(0, ttlMs);
+  const result: Record<string, number> = {};
+  if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+    for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+      const key = String(k || '').trim();
+      const ts = typeof v === 'number' ? v : Number(v);
+      if (key && Number.isFinite(ts) && ts >= cutoff) {
+        result[key] = ts;
+      }
+    }
+  }
+  return result;
+}
+
+export function pruneOrSightings(
+  rawSightings: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = ROLLING_DEDUP_TTL_MS,
+): Record<string, OrSightingEntry> {
+  const cutoff = nowMs - Math.max(0, ttlMs);
+  const pruned: Record<string, OrSightingEntry> = {};
+  if (rawSightings && typeof rawSightings === 'object' && !Array.isArray(rawSightings)) {
+    for (const [k, v] of Object.entries(rawSightings as Record<string, any>)) {
+      if (!v || typeof v !== 'object') continue;
+      const seenAt = Number(v.seenAt || 0);
+      const name = String(v.name || '').trim();
+      if (Number.isFinite(seenAt) && seenAt >= cutoff && name) {
+        pruned[k] = {
+          name,
+          mrn: String(v.mrn || '').trim(),
+          orRoom: String(v.orRoom || 'OR').trim(),
+          seenAt,
+          physician: String(v.physician || '').trim(),
+          contractor: String(v.contractor || '').trim(),
+        };
+      }
+    }
+  }
+  return pruned;
+}
+
+interface ParsedRawRow {
+  name: string;
+  mrn: string;
+  cleanMrn: string;
+  bed: string;
+  physician: string;
+  contractor: string;
+}
+
+function parseRawRow(row: any): ParsedRawRow | null {
+  if (!row) return null;
+  let bed = '';
+  let name = '';
+  let mrn = '';
+  let physician = '';
+  let contractor = '';
+
+  if (Array.isArray(row)) {
+    if (row.length < 3) return null;
+    bed = cleanRoomStr(row[1]);
+    const cell2 = String(row[2] ?? '').trim();
+    const cell3 = String(row[3] ?? '').trim();
+    const hasArabicIn2 = /[\u0600-\u06FF]/.test(cell2);
+    if (row.length < 35 || hasArabicIn2 || (/^\d+$/.test(cell3) && !/^\d+$/.test(cell2))) {
+      name = cell2;
+      mrn = /^\d+$/.test(cell3) ? cell3 : '';
+      physician = String(row[14] ?? '').trim();
+      contractor = String(row[6] ?? '').trim();
+    } else {
+      mrn = cell2;
+      name = cell3;
+      physician = String(row[22] ?? '').trim();
+      contractor = String(row[12] ?? '').trim();
+    }
+  } else if (typeof row === 'object') {
+    bed = cleanRoomStr(row.bed ?? row.room ?? row['Bed#'] ?? row['Unnamed: 1'] ?? '');
+    if (row.name || row.Patient || row['Patient Name']) {
+      name = String(row.name ?? row.Patient ?? row['Patient Name'] ?? '').trim();
+      mrn = String(row.mrn ?? row.MRN ?? row['Unnamed: 2'] ?? '').trim();
+      physician = String(
+        row.physician ?? row.TreatingPhysicianName ?? row['Unnamed: 22'] ?? row['Unnamed: 14'] ?? '',
+      ).trim();
+      contractor = String(
+        row.contractor ?? row.ContractorName ?? row['Unnamed: 12'] ?? row['Unnamed: 6'] ?? '',
+      ).trim();
+    } else {
+      const cell2 = String(row['Unnamed: 2'] ?? '').trim();
+      const cell3 = String(row['Unnamed: 3'] ?? '').trim();
+      const hasArabicIn2 = /[\u0600-\u06FF]/.test(cell2);
+      if (hasArabicIn2 || (/^\d+$/.test(cell3) && !/^\d+$/.test(cell2))) {
+        name = cell2;
+        mrn = /^\d+$/.test(cell3) ? cell3 : '';
+      } else {
+        mrn = cell2;
+        name = cell3;
+      }
+      physician = String(row['Unnamed: 22'] ?? row['Unnamed: 14'] ?? '').trim();
+      contractor = String(row['Unnamed: 12'] ?? row['Unnamed: 6'] ?? '').trim();
+    }
+  }
+
+  if (!bed || !name || /^\d+$/.test(name)) return null;
+  const bedLow = bed.toLowerCase();
+  const nameLow = name.toLowerCase();
+  if (
+    ['bed', 'bed#', 'room', 'الغرفة', 'غرفة', 'unnamed: 1'].includes(bedLow) ||
+    ['patient', 'patient name', 'المريض', 'name'].includes(nameLow)
+  ) {
+    return null;
+  }
+
+  const cleanMrn = cleanMrnDigits(mrn);
+  return { name, mrn: cleanMrn || mrn, cleanMrn, bed, physician, contractor };
+}
+
+export function detectOrToRoomTransfersFromRows(
+  rows: any[],
+  prevSightings: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = ROLLING_DEDUP_TTL_MS,
+): {
+  transfers: OrTransferCandidate[];
+  updatedSightings: Record<string, OrSightingEntry>;
+} {
+  const sightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
+  const currentOrKeys = new Set<string>();
+  const currentOrNormNames = new Set<string>();
+  const currentDestByKey = new Map<string, ParsedRawRow>();
+
+  for (const rawRow of rows || []) {
+    const rec = parseRawRow(rawRow);
+    if (!rec) continue;
+    const normName = normalizeNameForKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:') continue;
+
+    if (isOrOrRecoveryBed(rec.bed)) {
+      currentOrKeys.add(pKey);
+      if (normName) currentOrNormNames.add(normName);
+      const existing = sightings[pKey];
+      const preservedOrRoom =
+        existing && isOperatingRoomBed(existing.orRoom) ? existing.orRoom : rec.bed;
+      sightings[pKey] = {
+        name: rec.name,
+        mrn: rec.cleanMrn || rec.mrn,
+        orRoom: preservedOrRoom || rec.bed,
+        seenAt: nowMs,
+        physician: rec.physician,
+        contractor: rec.contractor,
+      };
+      continue;
+    }
+
+    if (isCompanionBed(rec.bed)) continue;
+    currentDestByKey.set(pKey, rec);
+  }
+
+  const transfers: OrTransferCandidate[] = [];
+  const keysToRemove: string[] = [];
+
+  for (const [sKey, sInfo] of Object.entries(sightings)) {
+    const sNormName = normalizeNameForKey(sInfo.name);
+    const sCleanMrn = cleanMrnDigits(sInfo.mrn);
+    const stillInOr = currentOrKeys.has(sKey) || (sNormName && currentOrNormNames.has(sNormName));
+    if (stillInOr) continue;
+
+    let matched = currentDestByKey.get(sKey);
+    if (!matched && sNormName) {
+      for (const rec of currentDestByKey.values()) {
+        if (sCleanMrn && rec.cleanMrn && sCleanMrn !== rec.cleanMrn) continue;
+        if (normalizeNameForKey(rec.name) === sNormName) {
+          matched = rec;
+          break;
+        }
+      }
+    }
+
+    if (matched) {
+      transfers.push({
+        name: matched.name || sInfo.name,
+        mrn: matched.cleanMrn || matched.mrn || sCleanMrn,
+        fromRoom: sInfo.orRoom || 'OR',
+        toRoom: matched.bed,
+        roomType: classifyOrDestinationRoom(matched.bed),
+        physician: matched.physician || sInfo.physician || '',
+        contractor: matched.contractor || sInfo.contractor || '',
+      });
+      keysToRemove.push(sKey);
+    }
+  }
+
+  for (const k of keysToRemove) {
+    delete sightings[k];
+  }
+
+  return { transfers, updatedSightings: sightings };
+}
+
+export function formatCairoTime(date: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const hour = map.hour === '24' ? '00' : (map.hour || '00');
+  return `${map.year}-${map.month}-${map.day} ${hour}:${map.minute}`;
+}
+
+export function formatOrTransferMessage(t: OrTransferCandidate, cairoTime?: string): string {
+  const name = String(t.name || '').trim() || 'Unknown';
+  const rawMrn = String(t.mrn || '').trim();
+  const mrn = !rawMrn || /^unknown-/i.test(rawMrn) ? '—' : rawMrn;
+  const fromRoom = String(t.fromRoom || '').trim() || 'OR';
+  const toRoom = String(t.toRoom || '').trim() || '—';
+  const typeBadge = t.roomType === 'ICU' ? 'ICU 🚨' : 'Ordinary Room 🛏️';
+  const rawPhys = String(t.physician || '').trim();
+  const physician =
+    !rawPhys || rawPhys === '-' ? '—' : /^dr\.?\s/i.test(rawPhys) ? rawPhys : `Dr. ${rawPhys}`;
+  const rawCont = String(t.contractor || '').trim().replace(/^\d+\s*[-–—]\s*/, '').trim();
+  const contractor = rawCont || 'Cash / Self-Pay';
+  const timeStr = cairoTime || formatCairoTime();
+
+  return [
+    '🏥 *OR to Room Transfer Notification*',
+    '━━━━━━━━━━━━━━━━━━━━',
+    `• *Patient:* ${name}`,
+    `• *MRN:* ${mrn}`,
+    `• *From:* ${fromRoom}`,
+    `• *To:* ${toRoom} (${typeBadge})`,
+    `• *Physician:* ${physician}`,
+    `• *Contractor:* ${contractor}`,
+    `• *Time:* ${timeStr}`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '_Elite Hospital Occupancy Manager_',
+  ].join('\n');
+}
+
+function getTargetGroups(env: OrTransferCheckEnv): string[] {
+  const raw = (env.GREEN_API_OR_TRANSFER_GROUP_IDS || env.GREEN_API_GROUP_IDS || '').trim();
+  if (!raw) return [];
+  return raw.split(',').map((g) => g.trim()).filter(Boolean);
+}
+
+function isEnabled(env: OrTransferCheckEnv): boolean {
+  const raw = String(env.OR_TRANSFER_WHATSAPP_ENABLED ?? '1').trim().toLowerCase();
+  return !['0', 'false', 'no', 'off'].includes(raw);
+}
+
+function isDryRun(env: OrTransferCheckEnv): boolean {
+  const raw = String(env.OR_TRANSFER_WHATSAPP_DRY_RUN ?? '0').trim().toLowerCase();
+  return ['1', 'true', 'yes', 'on'].includes(raw);
+}
+
+async function sendViaGreenApi(
+  env: OrTransferCheckEnv,
+  message: string,
+  groups: string[],
+  fetchFn: typeof fetch,
+): Promise<boolean> {
+  const instanceId = String(env.GREEN_API_INSTANCE_ID || '').trim();
+  const token = String(env.GREEN_API_TOKEN || '').trim();
+  if (!instanceId || !token || groups.length === 0) return false;
+
+  const url = `https://api.green-api.com/waInstance${instanceId}/sendMessage/${token}`;
+  let anyOk = false;
+  for (const chatId of groups) {
+    try {
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chatId, message }),
+      });
+      if (res.ok) anyOk = true;
+    } catch {
+      // Non-fatal; continue to other groups
+    }
+  }
+  return anyOk;
+}
+
+export async function runOrTransferCheck(
+  env: OrTransferCheckEnv,
+  options?: { fetchFn?: typeof fetch; nowMs?: number; force?: boolean },
+): Promise<OrTransferRunSummary> {
+  const fetchFn = options?.fetchFn || globalThis.fetch;
+  const nowMs = options?.nowMs ?? Date.now();
+  const supabaseUrl = String(env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const supabaseKey = String(env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+  if (!supabaseUrl || !supabaseKey) {
+    return {
+      skipped: true,
+      reason: 'missing_supabase_credentials',
+      sentTransfers: 0,
+      suppressedTransfers: 0,
+      sightingsCount: 0,
+      occupancyUpdatedAt: null,
+    };
+  }
+
+  const sbHeaders = {
+    apikey: supabaseKey,
+    Authorization: `Bearer ${supabaseKey}`,
+    'Content-Type': 'application/json',
+  };
+
+  // Step 1: Ultra-lightweight ~40 B updated_at check
+  const tsRes = await fetchFn(
+    `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.state/occupancy&select=updated_at`,
+    { method: 'GET', headers: sbHeaders },
+  );
+  if (!tsRes.ok) {
+    return {
+      skipped: true,
+      reason: `supabase_ts_http_${tsRes.status}`,
+      sentTransfers: 0,
+      suppressedTransfers: 0,
+      sightingsCount: 0,
+      occupancyUpdatedAt: null,
+    };
+  }
+  const tsRows = (await tsRes.json()) as Array<{ updated_at?: string }>;
+  const occUpdatedAt = String(tsRows?.[0]?.updated_at || '');
+  if (!options?.force && occUpdatedAt && occUpdatedAt === lastProcessedOccUpdatedAtInIsolate) {
+    return {
+      skipped: true,
+      reason: 'unchanged_in_isolate',
+      sentTransfers: 0,
+      suppressedTransfers: 0,
+      sightingsCount: 0,
+      occupancyUpdatedAt: occUpdatedAt,
+    };
+  }
+
+  // Step 2: Fetch state/occupancy & state/metadata in one batch query
+  const batchRes = await fetchFn(
+    `${supabaseUrl}/rest/v1/rtdb_nodes?path=in.(state/occupancy,state/metadata)&select=path,data,updated_at`,
+    { method: 'GET', headers: sbHeaders },
+  );
+  if (!batchRes.ok) {
+    return {
+      skipped: true,
+      reason: `supabase_batch_http_${batchRes.status}`,
+      sentTransfers: 0,
+      suppressedTransfers: 0,
+      sightingsCount: 0,
+      occupancyUpdatedAt: occUpdatedAt || null,
+    };
+  }
+  const batchRows = (await batchRes.json()) as Array<{ path: string; data: any; updated_at?: string }>;
+  let occNode: any = null;
+  let metaData: Record<string, any> = {};
+  for (const row of batchRows || []) {
+    if (row.path === 'state/occupancy') occNode = row.data;
+    if (row.path === 'state/metadata' && row.data && typeof row.data === 'object') {
+      metaData = { ...row.data };
+    }
+  }
+
+  if (!options?.force && occUpdatedAt && metaData.orWorkerLastOccUpdatedAt === occUpdatedAt) {
+    lastProcessedOccUpdatedAtInIsolate = occUpdatedAt;
+    return {
+      skipped: true,
+      reason: 'unchanged_in_metadata',
+      sentTransfers: 0,
+      suppressedTransfers: 0,
+      sightingsCount: Object.keys(pruneOrSightings(metaData.orRecentSightings, nowMs)).length,
+      occupancyUpdatedAt: occUpdatedAt,
+    };
+  }
+
+  const rows = Array.isArray(occNode?.current) ? occNode.current : [];
+  if (rows.length === 0) {
+    lastProcessedOccUpdatedAtInIsolate = occUpdatedAt;
+    return {
+      skipped: true,
+      reason: 'empty_occupancy',
+      sentTransfers: 0,
+      suppressedTransfers: 0,
+      sightingsCount: 0,
+      occupancyUpdatedAt: occUpdatedAt || null,
+    };
+  }
+
+  const prevSightings = pruneOrSightings(metaData.orRecentSightings, nowMs);
+  const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(rows, prevSightings, nowMs);
+  const sightingsChanged = JSON.stringify(prevSightings) !== JSON.stringify(updatedSightings);
+
+  const enabled = isEnabled(env);
+  const paused = Boolean(metaData.orTransferAutomationPaused);
+  const dryRun = isDryRun(env);
+  const groups = getTargetGroups(env);
+
+  let notifiedMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, nowMs);
+  const existingLogs: any[] = Array.isArray(metaData.orToRoomTransfers) ? [...metaData.orToRoomTransfers] : [];
+
+  let sentTransfers = 0;
+  let suppressedTransfers = 0;
+  let metadataDirty =
+    sightingsChanged || Boolean(occUpdatedAt && metaData.orWorkerLastOccUpdatedAt !== occUpdatedAt);
+
+  for (const t of transfers) {
+    if (isCompanionBed(t.toRoom) || isOrOrRecoveryBed(t.toRoom)) continue;
+    const keys = buildOrTransferDedupKeys(t);
+    if (keys.length === 0 || keys.some((k) => k in notifiedMap)) continue;
+
+    // Re-read state/metadata right before claiming to prevent race with Bridge or Vercel
+    const claimCheckRes = await fetchFn(
+      `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.state/metadata&select=data`,
+      { method: 'GET', headers: sbHeaders },
+    );
+    if (claimCheckRes.ok) {
+      const claimRows = (await claimCheckRes.json()) as Array<{ data?: any }>;
+      if (claimRows?.[0]?.data && typeof claimRows[0].data === 'object') {
+        metaData = { ...claimRows[0].data };
+        notifiedMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, nowMs);
+      }
+    }
+    if (keys.some((k) => k in notifiedMap)) continue;
+
+    const currentPaused = Boolean(metaData.orTransferAutomationPaused) || paused;
+    const cairoTime = formatCairoTime(new Date(nowMs));
+
+    // Atomically claim dual keys in Supabase before sending
+    const claimedMap: Record<string, number> = { ...notifiedMap };
+    for (const k of keys) claimedMap[k] = nowMs;
+    const nowIso = new Date(nowMs).toISOString();
+    const claimUpsert = await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
+      method: 'POST',
+      headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
+      body: JSON.stringify({
+        path: 'state/metadata',
+        data: { ...metaData, orTransferNotifiedAt: claimedMap },
+        updated_at: nowIso,
+      }),
+    });
+    if (!claimUpsert.ok) continue;
+    notifiedMap = claimedMap;
+    metaData.orTransferNotifiedAt = claimedMap;
+    metadataDirty = true;
+
+    let status: 'sent' | 'paused' | 'dry_run' = 'sent';
+    if (!enabled || currentPaused) {
+      status = 'paused';
+      suppressedTransfers++;
+    } else if (dryRun) {
+      status = 'dry_run';
+      sentTransfers++;
+    } else {
+      const message = formatOrTransferMessage(t, cairoTime);
+      const ok = await sendViaGreenApi(env, message, groups, fetchFn);
+      if (!ok) {
+        for (const k of keys) delete notifiedMap[k];
+        metaData.orTransferNotifiedAt = notifiedMap;
+        await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
+          method: 'POST',
+          headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
+          body: JSON.stringify({
+            path: 'state/metadata',
+            data: { ...metaData, orTransferNotifiedAt: notifiedMap },
+            updated_at: new Date().toISOString(),
+          }),
+        });
+        continue;
+      }
+      sentTransfers++;
+    }
+
+    const alreadyLogged = existingLogs.some((ex) =>
+      buildOrTransferDedupKeys({ name: ex?.name, mrn: ex?.mrn, toRoom: ex?.toRoom }).some((ek) =>
+        keys.includes(ek),
+      ),
+    );
+    if (!alreadyLogged) {
+      const logEntry: OrTransferLogEntry = {
+        id: `or-cf-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
+        ...t,
+        transferTime: cairoTime,
+        source: 'cloudflare',
+        status,
+      };
+      existingLogs.unshift(logEntry);
+    }
+  }
+
+  if (metadataDirty) {
+    const nowIso = new Date(nowMs).toISOString();
+    const updatedMeta = {
+      ...metaData,
+      orRecentSightings: updatedSightings,
+      orTransferNotifiedAt: notifiedMap,
+      orToRoomTransfers: existingLogs.slice(0, 200),
+      orWorkerLastOccUpdatedAt: occUpdatedAt || metaData.orWorkerLastOccUpdatedAt || '',
+    };
+    await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
+      method: 'POST',
+      headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
+      body: JSON.stringify({
+        path: 'state/metadata',
+        data: updatedMeta,
+        updated_at: nowIso,
+      }),
+    });
+  }
+
+  lastProcessedOccUpdatedAtInIsolate = occUpdatedAt;
+  return {
+    skipped: false,
+    sentTransfers,
+    suppressedTransfers,
+    sightingsCount: Object.keys(updatedSightings).length,
+    occupancyUpdatedAt: occUpdatedAt || null,
+  };
+}
+
+function isAuthorized(request: Request, env: OrTransferCheckEnv): boolean {
+  const expected = String(env.OR_TRANSFER_CRON_SECRET || env.CRON_SECRET || '').trim();
+  if (!expected) return true;
+  const url = new URL(request.url);
+  const auth = request.headers.get('authorization') || '';
+  const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
+  const headerSecret = (request.headers.get('x-cron-secret') || '').trim();
+  const querySecret = (url.searchParams.get('secret') || '').trim();
+  return bearer === expected || headerSecret === expected || querySecret === expected;
+}
+
+async function handleRequest(context: PagesEventContext<OrTransferCheckEnv>): Promise<Response> {
+  const url = new URL(context.request.url);
+  if (url.searchParams.get('health') === '1') {
+    return Response.json({
+      ok: true,
+      endpoint: 'elite-occu-gateway/api/whatsapp/or-transfer-check',
+      configured: Boolean(context.env?.SUPABASE_URL && context.env?.SUPABASE_SERVICE_ROLE_KEY),
+    });
+  }
+
+  if (!isAuthorized(context.request, context.env || {})) {
+    return Response.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const force = url.searchParams.get('force') === '1';
+  const summary = await runOrTransferCheck(context.env || {}, { force });
+  return Response.json({ ok: true, ...summary });
+}
+
+export const onRequestGet: PagesFunction<OrTransferCheckEnv> = handleRequest;
+export const onRequestPost: PagesFunction<OrTransferCheckEnv> = handleRequest;
