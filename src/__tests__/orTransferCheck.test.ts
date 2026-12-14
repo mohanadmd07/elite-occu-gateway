@@ -3,6 +3,7 @@ import {
   OR_TRANSFER_MONITOR_PATH,
   resetIsolateCacheForTests,
   runOrTransferCheck,
+  signOrTransferPayload,
   type OrTransferCheckEnv,
 } from '../../functions/api/whatsapp/or-transfer-check';
 
@@ -21,6 +22,10 @@ function createFakeBackend(
   initialMonitor: Record<string, any> | null,
   occUpdatedAt: string,
   initialPrevOcc: any[] = [],
+  options?: {
+    primaryStatus?: number;
+    mirrorStatus?: number;
+  },
 ) {
   const state = {
     occ: initialOcc,
@@ -29,12 +34,56 @@ function createFakeBackend(
     monitor: initialMonitor ? { ...initialMonitor } : null as Record<string, any> | null,
     wroteMetadata: false,
     greenApiMessages: [] as Array<{ chatId: string; message: string }>,
+    vercelRequests: [] as Array<{ url: string; headers: Record<string, string>; body: any }>,
     fetchCalls: [] as string[],
   };
 
   const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     state.fetchCalls.push(`${init?.method || 'GET'} ${url}`);
+
+    if (url.includes('/api/whatsapp/or-transfer-events')) {
+      const isPrimary = !url.includes('mirror');
+      const status = isPrimary ? (options?.primaryStatus ?? 503) : (options?.mirrorStatus ?? 503);
+      const rawBody = String(init?.body || '{}');
+      const parsedBody = JSON.parse(rawBody);
+      const headersObj: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === 'object') {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          headersObj[k.toLowerCase()] = String(v);
+        }
+      }
+      state.vercelRequests.push({ url, headers: headersObj, body: parsedBody });
+      if (status >= 200 && status < 300) {
+        const transfers = Array.isArray(parsedBody.transfers) ? parsedBody.transfers : [];
+        const existingLogs = Array.isArray(state.monitor?.orToRoomTransfers) ? [...state.monitor!.orToRoomTransfers] : [];
+        for (const t of transfers) {
+          existingLogs.unshift({
+            id: `or-tr-vercel-${t.mrn || t.name}`,
+            ...t,
+            transferTime: '2026-12-14 14:27',
+            source: parsedBody.source || 'cloudflare',
+            status: 'sent',
+          });
+        }
+        state.monitor = {
+          ...(state.monitor || {}),
+          orToRoomTransfers: existingLogs,
+          lastTransferAt: '2026-12-14T12:27:09Z',
+          lastTransferRoute: transfers[0] ? `${transfers[0].fromRoom || 'OR'} → ${transfers[0].toRoom}` : null,
+          lastTransferRoomType: transfers[0]?.roomType || null,
+        };
+        return new Response(
+          JSON.stringify({
+            success: true,
+            sentTransfers: transfers.length,
+            suppressedTransfers: 0,
+          }),
+          { status },
+        );
+      }
+      return new Response(JSON.stringify({ success: false, error: 'Unavailable' }), { status });
+    }
 
     if (url.includes('api.green-api.com')) {
       const body = JSON.parse(String(init?.body || '{}'));
@@ -180,7 +229,100 @@ describe('elite-occu-gateway /api/whatsapp/or-transfer-check', () => {
     const res = await runOrTransferCheck(BASE_ENV, { fetchFn, nowMs: t0 });
     expect(res.sentTransfers).toBe(0);
     expect(res.suppressedTransfers).toBe(1);
+    expect(res.dispatchPath).toBe('paused');
     expect(state.greenApiMessages).toHaveLength(0);
+    expect(state.vercelRequests).toHaveLength(0);
     expect(state.monitor?.orToRoomTransfers[0]?.status).toBe('paused');
+  });
+
+  it('forwards detected transfers via HMAC-signed POST to Primary Vercel and preserves Vercel-persisted logs', async () => {
+    const t0 = 1_765_670_000_000;
+    const { state, fetchFn } = createFakeBackend(
+      [{ 'Unnamed: 1': '313', 'Unnamed: 2': '279049', 'Unnamed: 3': 'Ibrahim Gamil' }],
+      {
+        orRecentSightings: {
+          'mrn:279049': { name: 'Ibrahim Gamil', mrn: '279049', orRoom: 'OR - 2', seenAt: t0 - 60_000 },
+        },
+      },
+      '2026-12-14T12:21:07Z',
+      [],
+      { primaryStatus: 200 },
+    );
+
+    const envWithoutGreenApi: OrTransferCheckEnv = {
+      SUPABASE_URL: BASE_ENV.SUPABASE_URL,
+      SUPABASE_SERVICE_ROLE_KEY: BASE_ENV.SUPABASE_SERVICE_ROLE_KEY,
+    };
+
+    const res = await runOrTransferCheck(envWithoutGreenApi, { fetchFn, nowMs: t0 });
+    expect(res.skipped).toBe(false);
+    expect(res.dispatchPath).toBe('vercel_primary');
+    expect(res.sentTransfers).toBe(1);
+    expect(res.failedTransfers).toBe(0);
+    expect(state.greenApiMessages).toHaveLength(0);
+    expect(state.vercelRequests).toHaveLength(1);
+    expect(state.vercelRequests[0].body.source).toBe('cloudflare');
+
+    const rawBody = JSON.stringify(state.vercelRequests[0].body);
+    const tsSec = Number(state.vercelRequests[0].headers['x-vip-alert-timestamp']);
+    const expectedSig = await signOrTransferPayload(rawBody, tsSec, BASE_ENV.SUPABASE_SERVICE_ROLE_KEY!);
+    expect(state.vercelRequests[0].headers['x-vip-alert-signature']).toBe(expectedSig);
+
+    // Crucial: Gateway's cursor update must NOT clobber Vercel's newly persisted orToRoomTransfers
+    expect(state.monitor?.orToRoomTransfers).toHaveLength(1);
+    expect(state.monitor?.orToRoomTransfers[0]?.toRoom).toBe('313');
+    expect(state.monitor?.orWorkerLastOccUpdatedAt).toBe('2026-12-14T12:21:07Z');
+  });
+
+  it('fails over from Primary Vercel to Mirror Vercel when Primary returns 503', async () => {
+    const t0 = 1_765_670_000_000;
+    const { state, fetchFn } = createFakeBackend(
+      [{ 'Unnamed: 1': 'ICU 2', 'Unnamed: 2': '3001', 'Unnamed: 3': 'Nadia Hassan' }],
+      {
+        orRecentSightings: {
+          'mrn:3001': { name: 'Nadia Hassan', mrn: '3001', orRoom: 'OR - 1', seenAt: t0 - 60_000 },
+        },
+      },
+      '2026-12-14T12:25:00Z',
+      [],
+      { primaryStatus: 503, mirrorStatus: 200 },
+    );
+
+    const res = await runOrTransferCheck(
+      { SUPABASE_URL: BASE_ENV.SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY: BASE_ENV.SUPABASE_SERVICE_ROLE_KEY },
+      { fetchFn, nowMs: t0 },
+    );
+    expect(res.dispatchPath).toBe('vercel_mirror');
+    expect(res.sentTransfers).toBe(1);
+    expect(state.vercelRequests).toHaveLength(2);
+    expect(state.vercelRequests[0].url).toContain('elite-occu.vercel.app');
+    expect(state.vercelRequests[1].url).toContain('elite-occu-mirror.vercel.app');
+  });
+
+  it('does NOT advance orWorkerLastOccUpdatedAt when both Vercel nodes fail and Green API is unconfigured', async () => {
+    const t0 = 1_765_670_000_000;
+    const { state, fetchFn } = createFakeBackend(
+      [{ 'Unnamed: 1': '420', 'Unnamed: 2': '4001', 'Unnamed: 3': 'Yousria Khalil' }],
+      {
+        orWorkerLastOccUpdatedAt: '2026-12-14T11:50:40Z',
+        orRecentSightings: {
+          'mrn:4001': { name: 'Yousria Khalil', mrn: '4001', orRoom: 'OR - 3', seenAt: t0 - 60_000 },
+        },
+      },
+      '2026-12-14T12:21:07Z',
+      [],
+      { primaryStatus: 503, mirrorStatus: 503 },
+    );
+
+    const res = await runOrTransferCheck(
+      { SUPABASE_URL: BASE_ENV.SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY: BASE_ENV.SUPABASE_SERVICE_ROLE_KEY },
+      { fetchFn, nowMs: t0 },
+    );
+    expect(res.sentTransfers).toBe(0);
+    expect(res.failedTransfers).toBe(1);
+    expect(res.lastError).toContain('green_api_not_configured_on_gateway');
+    // Cursor and sighting must remain preserved for automatic retry on next 3-min cron tick
+    expect(state.monitor?.orWorkerLastOccUpdatedAt).toBe('2026-12-14T11:50:40Z');
+    expect(state.monitor?.orRecentSightings?.['mrn:4001']).toBeDefined();
   });
 });

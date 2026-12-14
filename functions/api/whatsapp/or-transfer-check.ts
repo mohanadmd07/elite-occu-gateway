@@ -14,6 +14,9 @@
 export interface OrTransferCheckEnv {
   SUPABASE_URL?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
+  PRIMARY_APP_URL?: string;
+  MIRROR_APP_URL?: string;
+  OR_TRANSFER_EVENTS_URL?: string;
   GREEN_API_INSTANCE_ID?: string;
   GREEN_API_TOKEN?: string;
   GREEN_API_GROUP_IDS?: string;
@@ -62,11 +65,22 @@ export interface OrTransferLogEntry extends OrTransferCandidate {
   status: 'sent' | 'paused' | 'dry_run';
 }
 
+export type OrTransferDispatchPath =
+  | 'vercel_primary'
+  | 'vercel_mirror'
+  | 'direct_green_api'
+  | 'paused'
+  | 'dry_run'
+  | 'none';
+
 export interface OrTransferRunSummary {
   skipped: boolean;
   reason?: string;
   sentTransfers: number;
   suppressedTransfers: number;
+  failedTransfers: number;
+  dispatchPath: OrTransferDispatchPath;
+  lastError: string | null;
   sightingsCount: number;
   occupancyUpdatedAt: string | null;
 }
@@ -507,6 +521,127 @@ function isDryRun(env: OrTransferCheckEnv): boolean {
   return ['1', 'true', 'yes', 'on'].includes(raw);
 }
 
+const DEFAULT_PRIMARY_APP_URL = 'https://elite-occu.vercel.app';
+const DEFAULT_MIRROR_APP_URL = 'https://elite-occu-mirror.vercel.app';
+
+export function getVercelOrTransferEventUrls(env: OrTransferCheckEnv): Array<{ url: string; label: 'vercel_primary' | 'vercel_mirror' }> {
+  const explicit = String(env.OR_TRANSFER_EVENTS_URL || '').trim();
+  if (explicit) {
+    const urls = explicit.split(',').map((u) => u.trim()).filter(Boolean);
+    if (urls.length > 0) {
+      return urls.map((url, idx) => ({
+        url,
+        label: idx === 0 ? 'vercel_primary' : 'vercel_mirror',
+      }));
+    }
+  }
+  const primaryBase = String(env.PRIMARY_APP_URL || DEFAULT_PRIMARY_APP_URL).trim().replace(/\/+$/, '');
+  const mirrorBase = String(env.MIRROR_APP_URL || DEFAULT_MIRROR_APP_URL).trim().replace(/\/+$/, '');
+  const targets: Array<{ url: string; label: 'vercel_primary' | 'vercel_mirror' }> = [];
+  if (primaryBase) targets.push({ url: `${primaryBase}/api/whatsapp/or-transfer-events`, label: 'vercel_primary' });
+  if (mirrorBase && mirrorBase !== primaryBase) {
+    targets.push({ url: `${mirrorBase}/api/whatsapp/or-transfer-events`, label: 'vercel_mirror' });
+  }
+  return targets;
+}
+
+export async function signOrTransferPayload(
+  rawBody: string,
+  timestampSec: number,
+  secret: string,
+): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sigBuf = await globalThis.crypto.subtle.sign(
+    'HMAC',
+    key,
+    enc.encode(`${Math.trunc(timestampSec)}.${rawBody}`),
+  );
+  return Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function dispatchTransfersToVercel(
+  env: OrTransferCheckEnv,
+  transfers: OrTransferCandidate[],
+  nowMs: number,
+  fetchFn: typeof fetch,
+): Promise<{
+  ok: boolean;
+  dispatchPath?: 'vercel_primary' | 'vercel_mirror';
+  sentTransfers: number;
+  suppressedTransfers: number;
+  error?: string;
+}> {
+  const secret = String(env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!secret || transfers.length === 0) {
+    return { ok: false, sentTransfers: 0, suppressedTransfers: 0, error: 'missing_signing_secret' };
+  }
+
+  const targets = getVercelOrTransferEventUrls(env);
+  if (targets.length === 0) {
+    return { ok: false, sentTransfers: 0, suppressedTransfers: 0, error: 'no_vercel_targets' };
+  }
+
+  const rawBody = JSON.stringify({ transfers, source: 'cloudflare' });
+  const tsSec = Math.floor(nowMs / 1000);
+  const signature = await signOrTransferPayload(rawBody, tsSec, secret);
+  const errors: string[] = [];
+
+  for (const target of targets) {
+    try {
+      const res = await fetchFn(target.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-VIP-Alert-Timestamp': String(tsSec),
+          'X-VIP-Alert-Signature': signature,
+        },
+        body: rawBody,
+      });
+      if (!res.ok) {
+        errors.push(`${target.label}:HTTP_${res.status}`);
+        continue;
+      }
+      const body = (await res.json().catch(() => ({}))) as Record<string, any>;
+      if (body && body.success === false) {
+        errors.push(`${target.label}:${String(body.error || 'failed')}`);
+        continue;
+      }
+      return {
+        ok: true,
+        dispatchPath: target.label,
+        sentTransfers: Number(body?.sentTransfers || 0),
+        suppressedTransfers: Number(body?.suppressedTransfers || 0),
+      };
+    } catch (err: any) {
+      errors.push(`${target.label}:${err?.message || 'network_error'}`);
+    }
+  }
+
+  return {
+    ok: false,
+    sentTransfers: 0,
+    suppressedTransfers: 0,
+    error: errors.join('; ') || 'vercel_dispatch_failed',
+  };
+}
+
+function isGreenApiConfigured(env: OrTransferCheckEnv): boolean {
+  return Boolean(
+    String(env.GREEN_API_INSTANCE_ID || '').trim() &&
+      String(env.GREEN_API_TOKEN || '').trim() &&
+      getTargetGroups(env).length > 0,
+  );
+}
+
 async function sendViaGreenApi(
   env: OrTransferCheckEnv,
   message: string,
@@ -549,6 +684,9 @@ export async function runOrTransferCheck(
       reason: 'missing_supabase_credentials',
       sentTransfers: 0,
       suppressedTransfers: 0,
+      failedTransfers: 0,
+      dispatchPath: 'none',
+      lastError: null,
       sightingsCount: 0,
       occupancyUpdatedAt: null,
     };
@@ -571,6 +709,9 @@ export async function runOrTransferCheck(
       reason: `supabase_ts_http_${tsRes.status}`,
       sentTransfers: 0,
       suppressedTransfers: 0,
+      failedTransfers: 0,
+      dispatchPath: 'none',
+      lastError: `supabase_ts_http_${tsRes.status}`,
       sightingsCount: 0,
       occupancyUpdatedAt: null,
     };
@@ -583,6 +724,9 @@ export async function runOrTransferCheck(
       reason: 'unchanged_in_isolate',
       sentTransfers: 0,
       suppressedTransfers: 0,
+      failedTransfers: 0,
+      dispatchPath: 'none',
+      lastError: null,
       sightingsCount: 0,
       occupancyUpdatedAt: occUpdatedAt,
     };
@@ -599,6 +743,9 @@ export async function runOrTransferCheck(
       reason: `supabase_batch_http_${batchRes.status}`,
       sentTransfers: 0,
       suppressedTransfers: 0,
+      failedTransfers: 0,
+      dispatchPath: 'none',
+      lastError: `supabase_batch_http_${batchRes.status}`,
       sightingsCount: 0,
       occupancyUpdatedAt: occUpdatedAt || null,
     };
@@ -649,6 +796,9 @@ export async function runOrTransferCheck(
       reason: 'unchanged_in_metadata',
       sentTransfers: 0,
       suppressedTransfers: 0,
+      failedTransfers: 0,
+      dispatchPath: 'none',
+      lastError: null,
       sightingsCount: Object.keys(pruneOrSightings(monitorData.orRecentSightings, nowMs)).length,
       occupancyUpdatedAt: occUpdatedAt,
     };
@@ -663,6 +813,9 @@ export async function runOrTransferCheck(
       reason: 'empty_occupancy',
       sentTransfers: 0,
       suppressedTransfers: 0,
+      failedTransfers: 0,
+      dispatchPath: 'none',
+      lastError: null,
       sightingsCount: 0,
       occupancyUpdatedAt: occUpdatedAt || null,
     };
@@ -693,6 +846,9 @@ export async function runOrTransferCheck(
 
   let sentTransfers = 0;
   let suppressedTransfers = 0;
+  let failedTransfers = 0;
+  let dispatchPath: OrTransferDispatchPath = 'none';
+  let lastError: string | null = null;
   let lastTransferAt: string | null =
     typeof monitorData.lastTransferAt === 'string' ? monitorData.lastTransferAt : null;
   let lastTransferRoute: string | null =
@@ -708,104 +864,177 @@ export async function runOrTransferCheck(
     storedDayKey !== activeDayKey ||
     Boolean(occUpdatedAt && monitorData.orWorkerLastOccUpdatedAt !== occUpdatedAt);
 
-  for (const t of transfers) {
-    if (isCompanionBed(t.toRoom) || isOrOrRecoveryBed(t.toRoom)) continue;
+  const pendingTransfers = transfers.filter((t) => {
+    if (isCompanionBed(t.toRoom) || isOrOrRecoveryBed(t.toRoom)) return false;
     const keys = buildOrTransferDedupKeys(t);
-    if (keys.length === 0 || keys.some((k) => k in notifiedMap)) continue;
+    return keys.length > 0 && !keys.some((k) => k in notifiedMap);
+  });
 
-    // Re-read dedicated state/or_transfer_monitor right before claiming to prevent race with Bridge or Vercel
-    const claimCheckRes = await fetchFn(
-      `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.${OR_TRANSFER_MONITOR_PATH}&select=data`,
-      { method: 'GET', headers: sbHeaders },
-    );
-    if (claimCheckRes.ok) {
-      const claimRows = (await claimCheckRes.json()) as Array<{ data?: any }>;
-      if (claimRows?.[0]?.data && typeof claimRows[0].data === 'object') {
-        monitorData = { ...claimRows[0].data };
-        notifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, nowMs);
+  // Primary unattended dispatch path: forward detected transfers (HMAC-signed) to Vercel
+  // (Primary -> Mirror failover), so Green API keys live in one place and Vercel updates orToRoomTransfers.
+  let handledByVercel = false;
+  if (pendingTransfers.length > 0 && enabled && !paused && !dryRun) {
+    const vercelRes = await dispatchTransfersToVercel(env, pendingTransfers, nowMs, fetchFn);
+    if (vercelRes.ok) {
+      handledByVercel = true;
+      dispatchPath = vercelRes.dispatchPath || 'vercel_primary';
+      sentTransfers = vercelRes.sentTransfers;
+      suppressedTransfers = vercelRes.suppressedTransfers;
+      monitorDirty = true;
+
+      // Re-read state/or_transfer_monitor so we NEVER clobber Vercel's newly persisted orToRoomTransfers / lastTransfer*
+      try {
+        const freshRes = await fetchFn(
+          `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.${OR_TRANSFER_MONITOR_PATH}&select=data`,
+          { method: 'GET', headers: sbHeaders },
+        );
+        if (freshRes.ok) {
+          const freshRows = (await freshRes.json()) as Array<{ data?: any }>;
+          if (freshRows?.[0]?.data && typeof freshRows[0].data === 'object') {
+            monitorData = { ...freshRows[0].data };
+            notifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, nowMs);
+            if (Array.isArray(monitorData.orToRoomTransfers)) {
+              existingLogs.splice(0, existingLogs.length, ...monitorData.orToRoomTransfers);
+            }
+            lastTransferAt = typeof monitorData.lastTransferAt === 'string' ? monitorData.lastTransferAt : lastTransferAt;
+            lastTransferRoute = typeof monitorData.lastTransferRoute === 'string' ? monitorData.lastTransferRoute : lastTransferRoute;
+            lastTransferRoomType =
+              monitorData.lastTransferRoomType === 'ICU' || monitorData.lastTransferRoomType === 'Ordinary Room'
+                ? monitorData.lastTransferRoomType
+                : lastTransferRoomType;
+          }
+        }
+      } catch {
+        // Non-fatal; proceed with best available state
       }
-    }
-    if (keys.some((k) => k in notifiedMap)) continue;
-
-    const currentPaused = Boolean(monitorData.orTransferAutomationPaused) || paused;
-    const cairoTime = formatCairoTime(new Date(nowMs));
-
-    // Atomically claim dual keys in dedicated state/or_transfer_monitor before sending
-    const claimedMap: Record<string, number> = { ...notifiedMap };
-    for (const k of keys) claimedMap[k] = nowMs;
-    const nowIso = new Date(nowMs).toISOString();
-    const claimUpsert = await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
-      method: 'POST',
-      headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
-      body: JSON.stringify({
-        path: OR_TRANSFER_MONITOR_PATH,
-        data: { ...monitorData, dayKey: activeDayKey, orTransferNotifiedAt: claimedMap },
-        updated_at: nowIso,
-      }),
-    });
-    if (!claimUpsert.ok) continue;
-    notifiedMap = claimedMap;
-    monitorData.orTransferNotifiedAt = claimedMap;
-    monitorDirty = true;
-
-    let status: 'sent' | 'paused' | 'dry_run' = 'sent';
-    if (!enabled || currentPaused) {
-      status = 'paused';
-      suppressedTransfers++;
-    } else if (dryRun) {
-      status = 'dry_run';
-      sentTransfers++;
     } else {
-      const message = formatOrTransferMessage(t, cairoTime);
-      const ok = await sendViaGreenApi(env, message, groups, fetchFn);
-      if (!ok) {
-        for (const k of keys) delete notifiedMap[k];
-        monitorData.orTransferNotifiedAt = notifiedMap;
-        await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
+      lastError = vercelRes.error || 'vercel_dispatch_failed';
+    }
+  }
+
+  // Fallback path: local handling for paused/dry-run, or direct Green API backup if both Vercel nodes failed
+  if (!handledByVercel && pendingTransfers.length > 0) {
+    const canFallbackGreenApi = !enabled || paused || dryRun || isGreenApiConfigured(env);
+    if (!canFallbackGreenApi) {
+      failedTransfers = pendingTransfers.length;
+      lastError = `${lastError ? `${lastError}; ` : ''}green_api_not_configured_on_gateway`;
+    } else {
+      for (const t of pendingTransfers) {
+        const keys = buildOrTransferDedupKeys(t);
+        if (keys.length === 0 || keys.some((k) => k in notifiedMap)) continue;
+
+        // Re-read dedicated state/or_transfer_monitor right before claiming to prevent race with Bridge or Vercel
+        const claimCheckRes = await fetchFn(
+          `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.${OR_TRANSFER_MONITOR_PATH}&select=data`,
+          { method: 'GET', headers: sbHeaders },
+        );
+        if (claimCheckRes.ok) {
+          const claimRows = (await claimCheckRes.json()) as Array<{ data?: any }>;
+          if (claimRows?.[0]?.data && typeof claimRows[0].data === 'object') {
+            monitorData = { ...claimRows[0].data };
+            notifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, nowMs);
+          }
+        }
+        if (keys.some((k) => k in notifiedMap)) continue;
+
+        const currentPaused = Boolean(monitorData.orTransferAutomationPaused) || paused;
+        const cairoTime = formatCairoTime(new Date(nowMs));
+
+        // Atomically claim dual keys in dedicated state/or_transfer_monitor before sending
+        const claimedMap: Record<string, number> = { ...notifiedMap };
+        for (const k of keys) claimedMap[k] = nowMs;
+        const nowIso = new Date(nowMs).toISOString();
+        const claimUpsert = await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
           method: 'POST',
           headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
           body: JSON.stringify({
             path: OR_TRANSFER_MONITOR_PATH,
-            data: { ...monitorData, dayKey: activeDayKey, orTransferNotifiedAt: notifiedMap },
-            updated_at: new Date().toISOString(),
+            data: { ...monitorData, dayKey: activeDayKey, orTransferNotifiedAt: claimedMap },
+            updated_at: nowIso,
           }),
         });
-        continue;
+        if (!claimUpsert.ok) {
+          failedTransfers++;
+          lastError = `claim_upsert_http_${claimUpsert.status}`;
+          continue;
+        }
+        notifiedMap = claimedMap;
+        monitorData.orTransferNotifiedAt = claimedMap;
+        monitorDirty = true;
+
+        let status: 'sent' | 'paused' | 'dry_run' = 'sent';
+        if (!enabled || currentPaused) {
+          status = 'paused';
+          dispatchPath = 'paused';
+          suppressedTransfers++;
+        } else if (dryRun) {
+          status = 'dry_run';
+          dispatchPath = 'dry_run';
+          sentTransfers++;
+        } else {
+          const message = formatOrTransferMessage(t, cairoTime);
+          const ok = await sendViaGreenApi(env, message, groups, fetchFn);
+          if (!ok) {
+            failedTransfers++;
+            lastError = `${lastError ? `${lastError}; ` : ''}direct_green_api_failed`;
+            for (const k of keys) delete notifiedMap[k];
+            monitorData.orTransferNotifiedAt = notifiedMap;
+            await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
+              method: 'POST',
+              headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
+              body: JSON.stringify({
+                path: OR_TRANSFER_MONITOR_PATH,
+                data: { ...monitorData, dayKey: activeDayKey, orTransferNotifiedAt: notifiedMap },
+                updated_at: new Date().toISOString(),
+              }),
+            });
+            continue;
+          }
+          dispatchPath = 'direct_green_api';
+          sentTransfers++;
+        }
+
+        lastTransferAt = nowIso;
+        lastTransferRoute = `${t.fromRoom || 'OR'} → ${t.toRoom}`;
+        lastTransferRoomType = t.roomType;
+
+        const alreadyLogged = existingLogs.some((ex) =>
+          buildOrTransferDedupKeys({ name: ex?.name, mrn: ex?.mrn, toRoom: ex?.toRoom }).some((ek) =>
+            keys.includes(ek),
+          ),
+        );
+        if (!alreadyLogged) {
+          const logEntry: OrTransferLogEntry = {
+            id: `or-cf-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
+            ...t,
+            transferTime: cairoTime,
+            source: 'cloudflare',
+            status,
+          };
+          existingLogs.unshift(logEntry);
+        }
       }
-      sentTransfers++;
-    }
-
-    lastTransferAt = nowIso;
-    lastTransferRoute = `${t.fromRoom || 'OR'} → ${t.toRoom}`;
-    lastTransferRoomType = t.roomType;
-
-    const alreadyLogged = existingLogs.some((ex) =>
-      buildOrTransferDedupKeys({ name: ex?.name, mrn: ex?.mrn, toRoom: ex?.toRoom }).some((ek) =>
-        keys.includes(ek),
-      ),
-    );
-    if (!alreadyLogged) {
-      const logEntry: OrTransferLogEntry = {
-        id: `or-cf-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
-        ...t,
-        transferTime: cairoTime,
-        source: 'cloudflare',
-        status,
-      };
-      existingLogs.unshift(logEntry);
     }
   }
 
-  if (monitorDirty) {
+  // Never advance orWorkerLastOccUpdatedAt or drop sightings if any detected transfer failed to dispatch,
+  // so the next 3-minute cron tick automatically retries!
+  const shouldAdvanceCursor = failedTransfers === 0;
+  const nextWorkerCursor = shouldAdvanceCursor
+    ? (occUpdatedAt || monitorData.orWorkerLastOccUpdatedAt || '')
+    : (monitorData.orWorkerLastOccUpdatedAt || '');
+  const sightingsToPersist = shouldAdvanceCursor ? updatedSightings : prevSightings;
+
+  if (monitorDirty && shouldAdvanceCursor) {
     const nowIso = new Date(nowMs).toISOString();
     const updatedMonitor = {
       ...monitorData,
       dayKey: activeDayKey,
-      orRecentSightings: updatedSightings,
+      orRecentSightings: sightingsToPersist,
       orTransferNotifiedAt: notifiedMap,
       orToRoomTransfers: existingLogs.slice(0, 200),
       orTransferAutomationPaused: Boolean(monitorData.orTransferAutomationPaused),
-      orWorkerLastOccUpdatedAt: occUpdatedAt || monitorData.orWorkerLastOccUpdatedAt || '',
+      orWorkerLastOccUpdatedAt: nextWorkerCursor,
       lastTransferAt,
       lastTransferRoute,
       lastTransferRoomType,
@@ -821,11 +1050,16 @@ export async function runOrTransferCheck(
     });
   }
 
-  lastProcessedOccUpdatedAtInIsolate = occUpdatedAt;
+  if (shouldAdvanceCursor) {
+    lastProcessedOccUpdatedAtInIsolate = occUpdatedAt;
+  }
   return {
     skipped: false,
     sentTransfers,
     suppressedTransfers,
+    failedTransfers,
+    dispatchPath,
+    lastError,
     sightingsCount: Object.keys(updatedSightings).length,
     occupancyUpdatedAt: occUpdatedAt || null,
   };
@@ -845,10 +1079,13 @@ function isAuthorized(request: Request, env: OrTransferCheckEnv): boolean {
 async function handleRequest(context: PagesEventContext<OrTransferCheckEnv>): Promise<Response> {
   const url = new URL(context.request.url);
   if (url.searchParams.get('health') === '1') {
+    const env = context.env || {};
     return Response.json({
       ok: true,
       endpoint: 'elite-occu-gateway/api/whatsapp/or-transfer-check',
-      configured: Boolean(context.env?.SUPABASE_URL && context.env?.SUPABASE_SERVICE_ROLE_KEY),
+      configured: Boolean(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY),
+      vercelTargetsCount: getVercelOrTransferEventUrls(env).length,
+      greenApiFallbackConfigured: isGreenApiConfigured(env),
     });
   }
 
