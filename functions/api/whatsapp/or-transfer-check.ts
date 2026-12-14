@@ -535,8 +535,8 @@ export function getVercelOrTransferEventUrls(env: OrTransferCheckEnv): Array<{ u
       }));
     }
   }
-  const primaryBase = String(env.PRIMARY_APP_URL || DEFAULT_PRIMARY_APP_URL).trim().replace(/\/+$/, '');
-  const mirrorBase = String(env.MIRROR_APP_URL || DEFAULT_MIRROR_APP_URL).trim().replace(/\/+$/, '');
+  const primaryBase = String(env.PRIMARY_APP_URL || (env as any).PRIMARY_URL || DEFAULT_PRIMARY_APP_URL).trim().replace(/\/+$/, '');
+  const mirrorBase = String(env.MIRROR_APP_URL || (env as any).MIRROR_URL || DEFAULT_MIRROR_APP_URL).trim().replace(/\/+$/, '');
   const targets: Array<{ url: string; label: 'vercel_primary' | 'vercel_mirror' }> = [];
   if (primaryBase) targets.push({ url: `${primaryBase}/api/whatsapp/or-transfer-events`, label: 'vercel_primary' });
   if (mirrorBase && mirrorBase !== primaryBase) {
@@ -566,6 +566,39 @@ export async function signOrTransferPayload(
   return Array.from(new Uint8Array(sigBuf))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+async function probeVercelTargets(
+  env: OrTransferCheckEnv,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<Array<{ label: string; url: string; status: number; ok: boolean; body: string }>> {
+  const secret = String(env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const targets = getVercelOrTransferEventUrls(env);
+  if (!secret || targets.length === 0) {
+    return [{ label: 'config', url: '', status: 0, ok: false, body: 'missing_secret_or_targets' }];
+  }
+  const rawBody = JSON.stringify({ transfers: [], source: 'cloudflare' });
+  const tsSec = Math.floor(Date.now() / 1000);
+  const signature = await signOrTransferPayload(rawBody, tsSec, secret);
+  const results: Array<{ label: string; url: string; status: number; ok: boolean; body: string }> = [];
+  for (const t of targets) {
+    try {
+      const res = await fetchFn(t.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-VIP-Alert-Timestamp': String(tsSec),
+          'X-VIP-Alert-Signature': signature,
+        },
+        body: rawBody,
+      });
+      const text = (await res.text().catch(() => '')).slice(0, 200);
+      results.push({ label: t.label, url: t.url, status: res.status, ok: res.ok, body: text });
+    } catch (err: any) {
+      results.push({ label: t.label, url: t.url, status: 0, ok: false, body: String(err?.message || err) });
+    }
+  }
+  return results;
 }
 
 async function dispatchTransfersToVercel(
@@ -1087,6 +1120,14 @@ async function handleRequest(context: PagesEventContext<OrTransferCheckEnv>): Pr
       vercelTargetsCount: getVercelOrTransferEventUrls(env).length,
       greenApiFallbackConfigured: isGreenApiConfigured(env),
     });
+  }
+
+  if (url.searchParams.get('probe') === '1') {
+    if (!isAuthorized(context.request, context.env || {})) {
+      return Response.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    }
+    const probes = await probeVercelTargets(context.env || {});
+    return Response.json({ ok: true, probes });
   }
 
   if (!isAuthorized(context.request, context.env || {})) {
