@@ -28,7 +28,7 @@ describe('ops-status Cloudflare Pages Function', () => {
     );
 
     expect(capturedUrl).toContain(
-      'path=in.(settings%2Fsync_runners,settings%2Fsync_control,state%2Fmetadata,state%2Fcron_monitor_history,settings%2Fauto_vip_state,state%2Fdama_cases)'
+      'path=in.(settings%2Fsync_runners,settings%2Fsync_control,state%2Fmetadata,state%2Fcron_monitor_history,settings%2Fauto_vip_state,state%2Fdama_cases,state%2For_transfer_monitor)'
     );
     expect(capturedUrl).not.toContain('%2C');
   });

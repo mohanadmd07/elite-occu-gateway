@@ -71,6 +71,7 @@ export interface OrTransferRunSummary {
   occupancyUpdatedAt: string | null;
 }
 
+export const OR_TRANSFER_MONITOR_PATH = 'state/or_transfer_monitor';
 export const ROLLING_DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 let lastProcessedOccUpdatedAtInIsolate = '';
@@ -90,10 +91,16 @@ export function isOperatingRoomBed(bed?: string | null): boolean {
   const b = String(bed || '').trim().toLowerCase();
   if (!b) return false;
   return (
-    ['or', 'o.r', 'or1', 'or2', 'or3', 'or4', 'or5', 'or6', 'عمليات', 'غرفة عمليات'].includes(b) ||
+    /\bor\b/i.test(b) ||
+    /\bor\d+/i.test(b) ||
+    /\bor\s*-\s*\d+/i.test(b) ||
     b.startsWith('or-') ||
     b.startsWith('or ') ||
-    b.startsWith('or -')
+    b.startsWith('or -') ||
+    b.includes('operating room') ||
+    b.includes('operation room') ||
+    b.includes('operating theatre') ||
+    b.includes('عمليات')
   );
 }
 
@@ -308,16 +315,62 @@ function parseRawRow(row: any): ParsedRawRow | null {
   return { name, mrn: cleanMrn || mrn, cleanMrn, bed, physician, contractor };
 }
 
+export function getCairoActiveOperationalDate(nowMs: number = Date.now()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Cairo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(nowMs));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+    const y = Number(get('year'));
+    const m = Number(get('month'));
+    const d = Number(get('day'));
+    const hh = Number(get('hour')) % 24;
+    const mm = Number(get('minute'));
+    const baseUtc = Date.UTC(y, m - 1, d);
+    const targetUtc = hh === 23 && mm >= 59 ? baseUtc + 86_400_000 : baseUtc;
+    return new Date(targetUtc).toISOString().slice(0, 10);
+  } catch {
+    return new Date(nowMs).toISOString().slice(0, 10);
+  }
+}
+
 export function detectOrToRoomTransfersFromRows(
   rows: any[],
   prevSightings: unknown,
   nowMs: number = Date.now(),
   ttlMs: number = ROLLING_DEDUP_TTL_MS,
+  prevRows?: any[],
 ): {
   transfers: OrTransferCandidate[];
   updatedSightings: Record<string, OrSightingEntry>;
 } {
   const sightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
+
+  // Seed OR/Recovery sightings from state/occupancy.previous first so any patient who moved
+  // OR -> Room between two bridge syncs before the 3-minute cron tick is still caught!
+  for (const rawPrev of prevRows || []) {
+    const rec = parseRawRow(rawPrev);
+    if (!rec || !isOrOrRecoveryBed(rec.bed)) continue;
+    const normName = normalizeNameForKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:') continue;
+    if (!sightings[pKey]) {
+      sightings[pKey] = {
+        name: rec.name,
+        mrn: rec.cleanMrn || rec.mrn,
+        orRoom: rec.bed,
+        seenAt: nowMs,
+        physician: rec.physician,
+        contractor: rec.contractor,
+      };
+    }
+  }
   const currentOrKeys = new Set<string>();
   const currentOrNormNames = new Set<string>();
   const currentDestByKey = new Map<string, ParsedRawRow>();
@@ -535,9 +588,9 @@ export async function runOrTransferCheck(
     };
   }
 
-  // Step 2: Fetch state/occupancy & state/metadata in one batch query
+  // Step 2: Fetch state/occupancy & dedicated state/or_transfer_monitor (plus legacy metadata fallback only if needed)
   const batchRes = await fetchFn(
-    `${supabaseUrl}/rest/v1/rtdb_nodes?path=in.(state/occupancy,state/metadata)&select=path,data,updated_at`,
+    `${supabaseUrl}/rest/v1/rtdb_nodes?path=in.(state/occupancy,${OR_TRANSFER_MONITOR_PATH})&select=path,data,updated_at`,
     { method: 'GET', headers: sbHeaders },
   );
   if (!batchRes.ok) {
@@ -552,27 +605,57 @@ export async function runOrTransferCheck(
   }
   const batchRows = (await batchRes.json()) as Array<{ path: string; data: any; updated_at?: string }>;
   let occNode: any = null;
-  let metaData: Record<string, any> = {};
+  let monitorFound = false;
+  let monitorData: Record<string, any> = {};
   for (const row of batchRows || []) {
     if (row.path === 'state/occupancy') occNode = row.data;
-    if (row.path === 'state/metadata' && row.data && typeof row.data === 'object') {
-      metaData = { ...row.data };
+    if (row.path === OR_TRANSFER_MONITOR_PATH && row.data && typeof row.data === 'object') {
+      monitorData = { ...row.data };
+      monitorFound = true;
     }
   }
 
-  if (!options?.force && occUpdatedAt && metaData.orWorkerLastOccUpdatedAt === occUpdatedAt) {
+  // Graceful one-time migration from legacy state/metadata if state/or_transfer_monitor does not exist yet
+  if (!monitorFound) {
+    try {
+      const legacyRes = await fetchFn(
+        `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.state/metadata&select=data`,
+        { method: 'GET', headers: sbHeaders },
+      );
+      if (legacyRes.ok) {
+        const legacyRows = (await legacyRes.json()) as Array<{ data?: any }>;
+        const legacyMeta = legacyRows?.[0]?.data;
+        if (legacyMeta && typeof legacyMeta === 'object') {
+          if (legacyMeta.orRecentSightings) monitorData.orRecentSightings = legacyMeta.orRecentSightings;
+          if (legacyMeta.orTransferNotifiedAt) monitorData.orTransferNotifiedAt = legacyMeta.orTransferNotifiedAt;
+          if (Array.isArray(legacyMeta.orToRoomTransfers)) monitorData.orToRoomTransfers = legacyMeta.orToRoomTransfers;
+          if (typeof legacyMeta.orTransferAutomationPaused === 'boolean') {
+            monitorData.orTransferAutomationPaused = legacyMeta.orTransferAutomationPaused;
+          }
+          if (legacyMeta.orWorkerLastOccUpdatedAt) {
+            monitorData.orWorkerLastOccUpdatedAt = legacyMeta.orWorkerLastOccUpdatedAt;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  if (!options?.force && occUpdatedAt && monitorData.orWorkerLastOccUpdatedAt === occUpdatedAt) {
     lastProcessedOccUpdatedAtInIsolate = occUpdatedAt;
     return {
       skipped: true,
       reason: 'unchanged_in_metadata',
       sentTransfers: 0,
       suppressedTransfers: 0,
-      sightingsCount: Object.keys(pruneOrSightings(metaData.orRecentSightings, nowMs)).length,
+      sightingsCount: Object.keys(pruneOrSightings(monitorData.orRecentSightings, nowMs)).length,
       occupancyUpdatedAt: occUpdatedAt,
     };
   }
 
   const rows = Array.isArray(occNode?.current) ? occNode.current : [];
+  const prevRows = Array.isArray(occNode?.previous) ? occNode.previous : [];
   if (rows.length === 0) {
     lastProcessedOccUpdatedAtInIsolate = occUpdatedAt;
     return {
@@ -585,46 +668,69 @@ export async function runOrTransferCheck(
     };
   }
 
-  const prevSightings = pruneOrSightings(metaData.orRecentSightings, nowMs);
-  const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(rows, prevSightings, nowMs);
+  const activeDayKey = getCairoActiveOperationalDate(nowMs);
+  const storedDayKey = String(monitorData.dayKey || '').trim();
+  const isRolledDay = Boolean(storedDayKey && storedDayKey < activeDayKey);
+
+  const prevSightings = pruneOrSightings(monitorData.orRecentSightings, nowMs);
+  const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(
+    rows,
+    prevSightings,
+    nowMs,
+    ROLLING_DEDUP_TTL_MS,
+    prevRows,
+  );
   const sightingsChanged = JSON.stringify(prevSightings) !== JSON.stringify(updatedSightings);
 
   const enabled = isEnabled(env);
-  const paused = Boolean(metaData.orTransferAutomationPaused);
+  const paused = Boolean(monitorData.orTransferAutomationPaused);
   const dryRun = isDryRun(env);
   const groups = getTargetGroups(env);
 
-  let notifiedMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, nowMs);
-  const existingLogs: any[] = Array.isArray(metaData.orToRoomTransfers) ? [...metaData.orToRoomTransfers] : [];
+  let notifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, nowMs);
+  const existingLogs: any[] =
+    !isRolledDay && Array.isArray(monitorData.orToRoomTransfers) ? [...monitorData.orToRoomTransfers] : [];
 
   let sentTransfers = 0;
   let suppressedTransfers = 0;
-  let metadataDirty =
-    sightingsChanged || Boolean(occUpdatedAt && metaData.orWorkerLastOccUpdatedAt !== occUpdatedAt);
+  let lastTransferAt: string | null =
+    typeof monitorData.lastTransferAt === 'string' ? monitorData.lastTransferAt : null;
+  let lastTransferRoute: string | null =
+    typeof monitorData.lastTransferRoute === 'string' ? monitorData.lastTransferRoute : null;
+  let lastTransferRoomType: OrTransferRoomType | null =
+    monitorData.lastTransferRoomType === 'ICU' || monitorData.lastTransferRoomType === 'Ordinary Room'
+      ? monitorData.lastTransferRoomType
+      : null;
+
+  let monitorDirty =
+    sightingsChanged ||
+    isRolledDay ||
+    storedDayKey !== activeDayKey ||
+    Boolean(occUpdatedAt && monitorData.orWorkerLastOccUpdatedAt !== occUpdatedAt);
 
   for (const t of transfers) {
     if (isCompanionBed(t.toRoom) || isOrOrRecoveryBed(t.toRoom)) continue;
     const keys = buildOrTransferDedupKeys(t);
     if (keys.length === 0 || keys.some((k) => k in notifiedMap)) continue;
 
-    // Re-read state/metadata right before claiming to prevent race with Bridge or Vercel
+    // Re-read dedicated state/or_transfer_monitor right before claiming to prevent race with Bridge or Vercel
     const claimCheckRes = await fetchFn(
-      `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.state/metadata&select=data`,
+      `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.${OR_TRANSFER_MONITOR_PATH}&select=data`,
       { method: 'GET', headers: sbHeaders },
     );
     if (claimCheckRes.ok) {
       const claimRows = (await claimCheckRes.json()) as Array<{ data?: any }>;
       if (claimRows?.[0]?.data && typeof claimRows[0].data === 'object') {
-        metaData = { ...claimRows[0].data };
-        notifiedMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, nowMs);
+        monitorData = { ...claimRows[0].data };
+        notifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, nowMs);
       }
     }
     if (keys.some((k) => k in notifiedMap)) continue;
 
-    const currentPaused = Boolean(metaData.orTransferAutomationPaused) || paused;
+    const currentPaused = Boolean(monitorData.orTransferAutomationPaused) || paused;
     const cairoTime = formatCairoTime(new Date(nowMs));
 
-    // Atomically claim dual keys in Supabase before sending
+    // Atomically claim dual keys in dedicated state/or_transfer_monitor before sending
     const claimedMap: Record<string, number> = { ...notifiedMap };
     for (const k of keys) claimedMap[k] = nowMs;
     const nowIso = new Date(nowMs).toISOString();
@@ -632,15 +738,15 @@ export async function runOrTransferCheck(
       method: 'POST',
       headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
       body: JSON.stringify({
-        path: 'state/metadata',
-        data: { ...metaData, orTransferNotifiedAt: claimedMap },
+        path: OR_TRANSFER_MONITOR_PATH,
+        data: { ...monitorData, dayKey: activeDayKey, orTransferNotifiedAt: claimedMap },
         updated_at: nowIso,
       }),
     });
     if (!claimUpsert.ok) continue;
     notifiedMap = claimedMap;
-    metaData.orTransferNotifiedAt = claimedMap;
-    metadataDirty = true;
+    monitorData.orTransferNotifiedAt = claimedMap;
+    monitorDirty = true;
 
     let status: 'sent' | 'paused' | 'dry_run' = 'sent';
     if (!enabled || currentPaused) {
@@ -654,13 +760,13 @@ export async function runOrTransferCheck(
       const ok = await sendViaGreenApi(env, message, groups, fetchFn);
       if (!ok) {
         for (const k of keys) delete notifiedMap[k];
-        metaData.orTransferNotifiedAt = notifiedMap;
+        monitorData.orTransferNotifiedAt = notifiedMap;
         await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
           method: 'POST',
           headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
           body: JSON.stringify({
-            path: 'state/metadata',
-            data: { ...metaData, orTransferNotifiedAt: notifiedMap },
+            path: OR_TRANSFER_MONITOR_PATH,
+            data: { ...monitorData, dayKey: activeDayKey, orTransferNotifiedAt: notifiedMap },
             updated_at: new Date().toISOString(),
           }),
         });
@@ -668,6 +774,10 @@ export async function runOrTransferCheck(
       }
       sentTransfers++;
     }
+
+    lastTransferAt = nowIso;
+    lastTransferRoute = `${t.fromRoom || 'OR'} → ${t.toRoom}`;
+    lastTransferRoomType = t.roomType;
 
     const alreadyLogged = existingLogs.some((ex) =>
       buildOrTransferDedupKeys({ name: ex?.name, mrn: ex?.mrn, toRoom: ex?.toRoom }).some((ek) =>
@@ -686,21 +796,26 @@ export async function runOrTransferCheck(
     }
   }
 
-  if (metadataDirty) {
+  if (monitorDirty) {
     const nowIso = new Date(nowMs).toISOString();
-    const updatedMeta = {
-      ...metaData,
+    const updatedMonitor = {
+      ...monitorData,
+      dayKey: activeDayKey,
       orRecentSightings: updatedSightings,
       orTransferNotifiedAt: notifiedMap,
       orToRoomTransfers: existingLogs.slice(0, 200),
-      orWorkerLastOccUpdatedAt: occUpdatedAt || metaData.orWorkerLastOccUpdatedAt || '',
+      orTransferAutomationPaused: Boolean(monitorData.orTransferAutomationPaused),
+      orWorkerLastOccUpdatedAt: occUpdatedAt || monitorData.orWorkerLastOccUpdatedAt || '',
+      lastTransferAt,
+      lastTransferRoute,
+      lastTransferRoomType,
     };
     await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
       method: 'POST',
       headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
       body: JSON.stringify({
-        path: 'state/metadata',
-        data: updatedMeta,
+        path: OR_TRANSFER_MONITOR_PATH,
+        data: updatedMonitor,
         updated_at: nowIso,
       }),
     });

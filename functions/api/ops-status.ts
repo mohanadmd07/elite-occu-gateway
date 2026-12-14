@@ -54,6 +54,15 @@ export interface OpsStatusPayload {
     damaDate: string | null;
     updatedAt: string | null;
   };
+  orToRoomMonitor?: {
+    detectedTodayCount: number;
+    activeOrSightingsCount: number;
+    paused: boolean;
+    lastTransferAt: string | null;
+    lastTransferRoute: string | null;
+    lastTransferRoomType: 'ICU' | 'Ordinary Room' | null;
+    dayKey: string | null;
+  };
 }
 
 const RUNNER_ONLINE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes (heartbeat runs every 60s)
@@ -64,6 +73,7 @@ const OPS_PATHS = [
   'state/cron_monitor_history',
   'settings/auto_vip_state',
   'state/dama_cases',
+  'state/or_transfer_monitor',
 ];
 
 function getCairoActiveDamaDate(nowMs: number): string {
@@ -280,6 +290,34 @@ export function sanitizeOpsStatusRows(
       null,
   };
 
+  const orRow = byPath.get('state/or_transfer_monitor');
+  const orNode = orRow?.data || null;
+  const orDayKey = typeof orNode?.dayKey === 'string' ? orNode.dayKey.trim() : null;
+  const isOrDayCurrent = !orDayKey || orDayKey >= activeCairoDate;
+  const orTransfersList = isOrDayCurrent && Array.isArray(orNode?.orToRoomTransfers) ? orNode.orToRoomTransfers : [];
+  const latestOrItem = orTransfersList[0] || null;
+  const orSightingsObj =
+    orNode?.orRecentSightings && typeof orNode.orRecentSightings === 'object' ? orNode.orRecentSightings : {};
+  const orToRoomMonitor = {
+    detectedTodayCount: orTransfersList.length,
+    activeOrSightingsCount: Object.keys(orSightingsObj).length,
+    paused: Boolean(orNode?.orTransferAutomationPaused),
+    lastTransferAt:
+      (typeof orNode?.lastTransferAt === 'string' && orNode.lastTransferAt) ||
+      (typeof latestOrItem?.transferTime === 'string' && latestOrItem.transferTime) ||
+      null,
+    lastTransferRoute:
+      (typeof orNode?.lastTransferRoute === 'string' && orNode.lastTransferRoute) ||
+      (latestOrItem?.toRoom ? `${latestOrItem.fromRoom || 'OR'} → ${latestOrItem.toRoom}` : null),
+    lastTransferRoomType:
+      orNode?.lastTransferRoomType === 'ICU' || orNode?.lastTransferRoomType === 'Ordinary Room'
+        ? orNode.lastTransferRoomType
+        : latestOrItem?.roomType === 'ICU' || latestOrItem?.roomType === 'Ordinary Room'
+          ? latestOrItem.roomType
+          : null,
+    dayKey: orDayKey,
+  };
+
   return {
     configured: true,
     checkedAt: new Date(nowMs).toISOString(),
@@ -294,6 +332,7 @@ export function sanitizeOpsStatusRows(
     crons,
     vipMonitor,
     damaMonitor,
+    orToRoomMonitor,
   };
 }
 

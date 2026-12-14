@@ -573,6 +573,22 @@ function renderOpsSection(
       ? `<span class="ops-badge ok">Active</span>`
       : `<span class="ops-badge idle">Listening</span>`;
 
+  const orCount = opsStatus.orToRoomMonitor?.detectedTodayCount ?? 0;
+  const orSightings = opsStatus.orToRoomMonitor?.activeOrSightingsCount ?? 0;
+  const orPaused = Boolean(opsStatus.orToRoomMonitor?.paused);
+  const orBadge = orPaused
+    ? `<span class="ops-badge warn">Paused</span>`
+    : orCount > 0
+      ? `<span class="ops-badge ok">Active · ${orCount} today</span>`
+      : `<span class="ops-badge idle">Listening · ${orSightings} in OR</span>`;
+  const orLastWhen = opsStatus.orToRoomMonitor?.lastTransferAt
+    ? formatRelativeShort(opsStatus.orToRoomMonitor.lastTransferAt)
+    : '';
+  const orLastRoute = opsStatus.orToRoomMonitor?.lastTransferRoute || '';
+  const orLastText = orLastRoute
+    ? `${orLastRoute}${orLastWhen ? ` · ${orLastWhen}` : ''}`
+    : orLastWhen || 'None yet';
+
   container.innerHTML = `
     <div class="ops-block">
       <div class="ops-block-header">
@@ -610,6 +626,19 @@ function renderOpsSection(
         <div class="ops-block-header">
           ${damaBadge}
           <span class="ops-meta-text tabular-nums">DAMA Cases detected: ${damaDetectedCount}</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="ops-block">
+      <div class="ops-block-header">
+        <h3 class="ops-block-title">
+          <span>OR to Room Monitor</span>
+          <span class="ops-readonly-tag">Read-only</span>
+        </h3>
+        <div class="ops-block-header">
+          ${orBadge}
+          <span class="ops-meta-text tabular-nums">Last transfer: ${escapeHtml(orLastText)}</span>
         </div>
       </div>
     </div>
