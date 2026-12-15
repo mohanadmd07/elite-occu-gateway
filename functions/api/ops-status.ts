@@ -388,7 +388,7 @@ export async function fetchSanitizedOpsStatus(
 export const onRequestGet: PagesFunction<OpsStatusEnv> = async (context) => {
   const reqUrl = new URL(context.request.url);
   const bypassCache = reqUrl.searchParams.get('fresh') === '1';
-  const cacheTtl = Math.max(15, Number(context.env.OPS_CACHE_TTL_SECONDS || 60) || 60);
+  const cacheTtl = Math.max(15, Number(context.env.OPS_CACHE_TTL_SECONDS || 120) || 120);
 
   const cache = typeof caches !== 'undefined' ? (caches as any).default : null;
   const cacheKey = new Request(`${reqUrl.origin}/api/ops-status`, { method: 'GET' });

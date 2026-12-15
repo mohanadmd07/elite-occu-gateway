@@ -36,6 +36,7 @@ function createFakeBackend(
     greenApiMessages: [] as Array<{ chatId: string; message: string }>,
     vercelRequests: [] as Array<{ url: string; headers: Record<string, string>; body: any }>,
     fetchCalls: [] as string[],
+    postPreferHeaders: [] as string[],
   };
 
   const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -91,11 +92,25 @@ function createFakeBackend(
       return new Response(JSON.stringify({ idMessage: 'msg-1' }), { status: 200 });
     }
 
-    if (url.includes('path=eq.state/occupancy&select=updated_at')) {
-      return new Response(JSON.stringify([{ updated_at: state.occUpdatedAt }]), { status: 200 });
+    if (url.includes(`path=in.(state/occupancy,${OR_TRANSFER_MONITOR_PATH})&select=path,updated_at,cursor:data->>orWorkerLastOccUpdatedAt`)) {
+      const rows: any[] = [
+        {
+          path: 'state/occupancy',
+          updated_at: state.occUpdatedAt,
+          cursor: null,
+        },
+      ];
+      if (state.monitor) {
+        rows.push({
+          path: OR_TRANSFER_MONITOR_PATH,
+          updated_at: state.occUpdatedAt,
+          cursor: typeof state.monitor.orWorkerLastOccUpdatedAt === 'string' ? state.monitor.orWorkerLastOccUpdatedAt : null,
+        });
+      }
+      return new Response(JSON.stringify(rows), { status: 200 });
     }
 
-    if (url.includes(`path=in.(state/occupancy,${OR_TRANSFER_MONITOR_PATH})`)) {
+    if (url.includes(`path=in.(state/occupancy,${OR_TRANSFER_MONITOR_PATH})&select=path,data,updated_at`)) {
       const rows: any[] = [
         {
           path: 'state/occupancy',
@@ -125,6 +140,11 @@ function createFakeBackend(
     }
 
     if ((init?.method || 'GET') === 'POST' && url.endsWith('/rest/v1/rtdb_nodes')) {
+      const preferHdr =
+        init?.headers && typeof init.headers === 'object'
+          ? String((init.headers as Record<string, string>)['Prefer'] || (init.headers as Record<string, string>)['prefer'] || '')
+          : '';
+      state.postPreferHeaders.push(preferHdr);
       const body = JSON.parse(String(init?.body || '{}'));
       if (body.path === 'state/metadata') {
         state.wroteMetadata = true;
@@ -146,23 +166,35 @@ describe('elite-occu-gateway /api/whatsapp/or-transfer-check', () => {
     resetIsolateCacheForTests();
   });
 
-  it('short-circuits with 1 lightweight updated_at read when occupancy has not changed', async () => {
+  it('short-circuits with 1 lightweight cursor read (0 state/occupancy data downloads) even on a cold isolate when unchanged', async () => {
     const { state, fetchFn } = createFakeBackend(
       [{ 'Unnamed: 1': '305', 'Unnamed: 2': '1001', 'Unnamed: 3': 'Ahmed Ali' }],
       { orWorkerLastOccUpdatedAt: '2026-12-13T10:00:00Z' },
       '2026-12-13T10:00:00Z',
     );
 
+    // Cold isolate tick: must NOT fetch state/occupancy.data!
     const res1 = await runOrTransferCheck(BASE_ENV, { fetchFn, nowMs: 1_765_670_000_000 });
     expect(res1.skipped).toBe(true);
     expect(res1.reason).toBe('unchanged_in_metadata');
+    expect(state.fetchCalls.length).toBe(1);
+    expect(state.fetchCalls.some((c) => c.includes('select=path,data,updated_at'))).toBe(false);
 
+    // Warm isolate tick: still 1 lightweight read and unchanged_in_isolate
     const callsBefore = state.fetchCalls.length;
     const res2 = await runOrTransferCheck(BASE_ENV, { fetchFn, nowMs: 1_765_670_180_000 });
     expect(res2.skipped).toBe(true);
     expect(res2.reason).toBe('unchanged_in_isolate');
     expect(state.fetchCalls.length - callsBefore).toBe(1);
     expect(state.wroteMetadata).toBe(false);
+
+    // When occupancy updated_at advances, it MUST proceed to Step 2 and update cursor with return=minimal
+    state.occUpdatedAt = '2026-12-13T10:30:00Z';
+    const res3 = await runOrTransferCheck(BASE_ENV, { fetchFn, nowMs: 1_765_671_800_000 });
+    expect(res3.skipped).toBe(false);
+    expect(state.fetchCalls.some((c) => c.includes('select=path,data,updated_at'))).toBe(true);
+    expect(state.postPreferHeaders.length).toBeGreaterThan(0);
+    expect(state.postPreferHeaders.every((h) => h.includes('return=minimal'))).toBe(true);
   });
 
   it('detects previous (OR -7, OR8, Operating Room 2) -> current (SICU 1, 305, Day Case 1) in a single tick and never touches state/metadata', async () => {

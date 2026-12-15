@@ -731,9 +731,11 @@ export async function runOrTransferCheck(
     'Content-Type': 'application/json',
   };
 
-  // Step 1: Ultra-lightweight ~40 B updated_at check
+  // Step 1: Ultra-lightweight ~150 B cursor check (state/occupancy.updated_at + state/or_transfer_monitor cursor)
+  // Prevents cold Cloudflare isolates across edge PoPs from downloading the full ~250 KB state/occupancy payload
+  // on unchanged 3-minute cron ticks.
   const tsRes = await fetchFn(
-    `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.state/occupancy&select=updated_at`,
+    `${supabaseUrl}/rest/v1/rtdb_nodes?path=in.(state/occupancy,${OR_TRANSFER_MONITOR_PATH})&select=path,updated_at,cursor:data->>orWorkerLastOccUpdatedAt`,
     { method: 'GET', headers: sbHeaders },
   );
   if (!tsRes.ok) {
@@ -749,12 +751,29 @@ export async function runOrTransferCheck(
       occupancyUpdatedAt: null,
     };
   }
-  const tsRows = (await tsRes.json()) as Array<{ updated_at?: string }>;
-  const occUpdatedAt = String(tsRows?.[0]?.updated_at || '');
+  const tsRows = (await tsRes.json()) as Array<{ path?: string; updated_at?: string; cursor?: string | null }>;
+  const occMetaRow = (tsRows || []).find((r) => r?.path === 'state/occupancy') || tsRows?.[0];
+  const monitorMetaRow = (tsRows || []).find((r) => r?.path === OR_TRANSFER_MONITOR_PATH);
+  const occUpdatedAt = String(occMetaRow?.updated_at || '');
+  const monitorCursor = typeof monitorMetaRow?.cursor === 'string' ? monitorMetaRow.cursor : '';
   if (!options?.force && occUpdatedAt && occUpdatedAt === lastProcessedOccUpdatedAtInIsolate) {
     return {
       skipped: true,
       reason: 'unchanged_in_isolate',
+      sentTransfers: 0,
+      suppressedTransfers: 0,
+      failedTransfers: 0,
+      dispatchPath: 'none',
+      lastError: null,
+      sightingsCount: 0,
+      occupancyUpdatedAt: occUpdatedAt,
+    };
+  }
+  if (!options?.force && occUpdatedAt && monitorCursor && monitorCursor === occUpdatedAt) {
+    lastProcessedOccUpdatedAtInIsolate = occUpdatedAt;
+    return {
+      skipped: true,
+      reason: 'unchanged_in_metadata',
       sentTransfers: 0,
       suppressedTransfers: 0,
       failedTransfers: 0,
@@ -979,7 +998,7 @@ export async function runOrTransferCheck(
         const nowIso = new Date(nowMs).toISOString();
         const claimUpsert = await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
           method: 'POST',
-          headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
+          headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates,return=minimal' },
           body: JSON.stringify({
             path: OR_TRANSFER_MONITOR_PATH,
             data: { ...monitorData, dayKey: activeDayKey, orTransferNotifiedAt: claimedMap },
@@ -1014,7 +1033,7 @@ export async function runOrTransferCheck(
             monitorData.orTransferNotifiedAt = notifiedMap;
             await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
               method: 'POST',
-              headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
+              headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates,return=minimal' },
               body: JSON.stringify({
                 path: OR_TRANSFER_MONITOR_PATH,
                 data: { ...monitorData, dayKey: activeDayKey, orTransferNotifiedAt: notifiedMap },
@@ -1074,7 +1093,7 @@ export async function runOrTransferCheck(
     };
     await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
       method: 'POST',
-      headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates' },
+      headers: { ...sbHeaders, Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({
         path: OR_TRANSFER_MONITOR_PATH,
         data: updatedMonitor,
