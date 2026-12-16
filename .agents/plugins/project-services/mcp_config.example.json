@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "elite-occu-gateway-github": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer <YOUR_GITHUB_PAT_FOR_MOHANADMD07>"
+      }
+    }
+  }
+}

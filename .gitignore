@@ -3,3 +3,7 @@ dist
 .wrangler
 .dev.vars
 .DS_Store
+
+# Antigravity workspace MCP secrets (per-project account tokens)
+.agents/plugins/project-services/mcp_config.json
+.env.mcp
