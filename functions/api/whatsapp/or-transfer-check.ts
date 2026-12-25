@@ -14,6 +14,8 @@
 export interface OrTransferCheckEnv {
   SUPABASE_URL?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
+  PRIMARY_URL?: string;
+  MIRROR_URL?: string;
   PRIMARY_APP_URL?: string;
   MIRROR_APP_URL?: string;
   OR_TRANSFER_EVENTS_URL?: string;
@@ -596,8 +598,8 @@ export function getVercelOrTransferEventUrls(env: OrTransferCheckEnv): Array<{ u
       }));
     }
   }
-  const primaryBase = String(env.PRIMARY_APP_URL || (env as any).PRIMARY_URL || DEFAULT_PRIMARY_APP_URL).trim().replace(/\/+$/, '');
-  const mirrorBase = String(env.MIRROR_APP_URL || (env as any).MIRROR_URL || DEFAULT_MIRROR_APP_URL).trim().replace(/\/+$/, '');
+  const primaryBase = String(env.PRIMARY_APP_URL || env.PRIMARY_URL || DEFAULT_PRIMARY_APP_URL).trim().replace(/\/+$/, '');
+  const mirrorBase = String(env.MIRROR_APP_URL || env.MIRROR_URL || DEFAULT_MIRROR_APP_URL).trim().replace(/\/+$/, '');
   const targets: Array<{ url: string; label: 'vercel_primary' | 'vercel_mirror' }> = [];
   if (primaryBase) targets.push({ url: `${primaryBase}/api/whatsapp/or-transfer-events`, label: 'vercel_primary' });
   if (mirrorBase && mirrorBase !== primaryBase) {

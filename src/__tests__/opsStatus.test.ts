@@ -167,4 +167,36 @@ describe('ops-status Cloudflare Pages Function', () => {
       paused: true,
     });
   });
+
+  it('keeps runners online across the 4-minute Bridge heartbeat cadence and marks >7-minute heartbeats offline', () => {
+    const nowMs = Date.parse('2026-12-25T14:00:00.000Z');
+    const payload = sanitizeOpsStatusRows(
+      [
+        {
+          path: 'settings/sync_runners',
+          data: {
+            runners: {
+              mac1: {
+                platform: 'mac',
+                onPremReachable: true,
+                lastHeartbeatAt: '2026-12-25T13:55:30.000Z', // 4.5 minutes ago -> online
+              },
+              win1: {
+                platform: 'windows',
+                onPremReachable: true,
+                lastHeartbeatAt: '2026-12-25T13:52:00.000Z', // 8 minutes ago -> offline
+              },
+            },
+          },
+        },
+      ],
+      nowMs
+    );
+
+    expect(payload.sync.activeRunnersCount).toBe(1);
+    const mac = payload.sync.runners.find((r) => r.platform === 'mac');
+    const win = payload.sync.runners.find((r) => r.platform === 'windows');
+    expect(mac?.online).toBe(true);
+    expect(win?.online).toBe(false);
+  });
 });

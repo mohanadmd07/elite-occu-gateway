@@ -65,7 +65,7 @@ export interface OpsStatusPayload {
   };
 }
 
-const RUNNER_ONLINE_WINDOW_MS = 3 * 60 * 1000; // 3 minutes (heartbeat runs every 60s)
+const RUNNER_ONLINE_WINDOW_MS = 7 * 60 * 1000; // 7 minutes (keep-alive heartbeat runs every 4 min + jitter)
 const OPS_PATHS = [
   'settings/sync_runners',
   'settings/sync_control',
