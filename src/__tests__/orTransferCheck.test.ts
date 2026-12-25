@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   OR_TRANSFER_MONITOR_PATH,
+  ROLLING_DEDUP_TTL_MS,
+  pruneOrSightings,
   resetIsolateCacheForTests,
   runOrTransferCheck,
   signOrTransferPayload,
@@ -32,6 +34,7 @@ function createFakeBackend(
     prevOcc: initialPrevOcc,
     occUpdatedAt,
     monitor: initialMonitor ? { ...initialMonitor } : null as Record<string, any> | null,
+    locks: new Map<string, { data: any; updated_at: string }>(),
     wroteMetadata: false,
     greenApiMessages: [] as Array<{ chatId: string; message: string }>,
     vercelRequests: [] as Array<{ url: string; headers: Record<string, string>; body: any }>,
@@ -139,6 +142,20 @@ function createFakeBackend(
       return new Response(JSON.stringify([]), { status: 200 });
     }
 
+    if ((init?.method || 'GET') === 'GET' && url.includes('path=eq.locks%2F')) {
+      const m = url.match(/path=eq\.([^&]+)/);
+      const lockPath = m ? decodeURIComponent(m[1]) : '';
+      const entry = state.locks.get(lockPath);
+      return new Response(JSON.stringify(entry ? [entry] : []), { status: 200 });
+    }
+
+    if ((init?.method || 'GET') === 'DELETE' && url.includes('path=eq.locks%2F')) {
+      const m = url.match(/path=eq\.([^&]+)/);
+      const lockPath = m ? decodeURIComponent(m[1]) : '';
+      state.locks.delete(lockPath);
+      return new Response('', { status: 204 });
+    }
+
     if ((init?.method || 'GET') === 'POST' && url.endsWith('/rest/v1/rtdb_nodes')) {
       const preferHdr =
         init?.headers && typeof init.headers === 'object'
@@ -146,6 +163,13 @@ function createFakeBackend(
           : '';
       state.postPreferHeaders.push(preferHdr);
       const body = JSON.parse(String(init?.body || '{}'));
+      if (typeof body.path === 'string' && body.path.startsWith('locks/')) {
+        if (!preferHdr.includes('merge-duplicates') && state.locks.has(body.path)) {
+          return new Response(JSON.stringify({ code: '23505', message: 'duplicate key' }), { status: 409 });
+        }
+        state.locks.set(body.path, { data: body.data, updated_at: body.updated_at });
+        return new Response('', { status: 201 });
+      }
       if (body.path === 'state/metadata') {
         state.wroteMetadata = true;
       }
@@ -356,5 +380,77 @@ describe('elite-occu-gateway /api/whatsapp/or-transfer-check', () => {
     // Cursor and sighting must remain preserved for automatic retry on next 3-min cron tick
     expect(state.monitor?.orWorkerLastOccUpdatedAt).toBe('2026-12-14T11:50:40Z');
     expect(state.monitor?.orRecentSightings?.['mrn:4001']).toBeDefined();
+  });
+
+  it('uses a 6-hour OR cooldown, preserves sighting metadata, suppresses brief same-room bounce-backs, and respects atomic lock conflicts', async () => {
+    expect(ROLLING_DEDUP_TTL_MS).toBe(6 * 60 * 60 * 1000);
+    const t0 = 1_766_656_800_000;
+
+    // 1. pruneOrSightings preserves bounce-back metadata
+    const pruned = pruneOrSightings(
+      {
+        'mrn:275802': {
+          name: 'سوزان شكري صالح محمد',
+          mrn: '275802',
+          orRoom: 'OR - 5',
+          seenAt: t0 - 120_000,
+          firstSeenAt: t0 - 180_000,
+          confirmCount: 2,
+          fromInpatientRoom: 'BED 310',
+          missingPolls: 1,
+          simultaneousInpatient: true,
+        },
+      },
+      t0,
+    );
+    expect(pruned['mrn:275802']).toMatchObject({
+      firstSeenAt: t0 - 180_000,
+      confirmCount: 2,
+      fromInpatientRoom: 'BED 310',
+      missingPolls: 1,
+      simultaneousInpatient: true,
+    });
+
+    // 2. Brief (<10 min, 1-poll) simultaneous Room+OR pre-assignment flicker -> suppressed!
+    const { state: bounceState, fetchFn: bounceFetch } = createFakeBackend(
+      [{ 'Unnamed: 1': 'Bed 310', 'Unnamed: 2': '275802', 'Unnamed: 3': 'سوزان شكري صالح محمد' }],
+      {
+        orRecentSightings: {
+          'mrn:275802': {
+            name: 'سوزان شكري صالح محمد',
+            mrn: '275802',
+            orRoom: 'OR - 5',
+            seenAt: t0 - 180_000,
+            firstSeenAt: t0 - 180_000,
+            confirmCount: 1,
+            fromInpatientRoom: 'BED 310',
+            simultaneousInpatient: true,
+          },
+        },
+      },
+      '2026-12-25T09:11:00Z',
+    );
+    const bounceRes = await runOrTransferCheck(BASE_ENV, { fetchFn: bounceFetch, nowMs: t0 });
+    expect(bounceRes.sentTransfers).toBe(0);
+    expect(bounceState.greenApiMessages).toHaveLength(0);
+
+    // 3. Atomic lock conflict (409) prevents duplicate send on direct Green API fallback
+    resetIsolateCacheForTests();
+    const { state: lockState, fetchFn: lockFetch } = createFakeBackend(
+      [{ 'Unnamed: 1': 'ICU 4', 'Unnamed: 2': '9001', 'Unnamed: 3': 'Test Patient' }],
+      {
+        orRecentSightings: {
+          'mrn:9001': { name: 'Test Patient', mrn: '9001', orRoom: 'OR - 1', seenAt: t0 - 900_000 },
+        },
+      },
+      '2026-12-25T10:00:00Z',
+    );
+    lockState.locks.set('locks/or_transfer/mrn:9001->room:icu 4', {
+      data: { claimedAt: t0 - 5000, expiresAt: t0 + ROLLING_DEDUP_TTL_MS },
+      updated_at: new Date(t0 - 5000).toISOString(),
+    });
+    const lockRes = await runOrTransferCheck(BASE_ENV, { fetchFn: lockFetch, nowMs: t0 });
+    expect(lockRes.sentTransfers).toBe(0);
+    expect(lockState.greenApiMessages).toHaveLength(0);
   });
 });

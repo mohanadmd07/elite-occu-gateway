@@ -44,6 +44,11 @@ export interface OrSightingEntry {
   mrn: string;
   orRoom: string;
   seenAt: number;
+  firstSeenAt?: number;
+  confirmCount?: number;
+  fromInpatientRoom?: string;
+  missingPolls?: number;
+  simultaneousInpatient?: boolean;
   physician?: string;
   contractor?: string;
 }
@@ -86,7 +91,9 @@ export interface OrTransferRunSummary {
 }
 
 export const OR_TRANSFER_MONITOR_PATH = 'state/or_transfer_monitor';
-export const ROLLING_DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const OR_SIGHTING_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (OR sightings)
+export const ROLLING_DEDUP_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (dedups retries/midnight, allows next-day OR trips)
+export const SAME_ROOM_OR_MIN_DWELL_MS = 10 * 60 * 1000; // 10 minutes (suppresses brief same-room OR bounce-backs)
 
 let lastProcessedOccUpdatedAtInIsolate = '';
 
@@ -230,7 +237,7 @@ export function pruneRollingDedupMap(
 export function pruneOrSightings(
   rawSightings: unknown,
   nowMs: number = Date.now(),
-  ttlMs: number = ROLLING_DEDUP_TTL_MS,
+  ttlMs: number = OR_SIGHTING_TTL_MS,
 ): Record<string, OrSightingEntry> {
   const cutoff = nowMs - Math.max(0, ttlMs);
   const pruned: Record<string, OrSightingEntry> = {};
@@ -245,6 +252,11 @@ export function pruneOrSightings(
           mrn: String(v.mrn || '').trim(),
           orRoom: String(v.orRoom || 'OR').trim(),
           seenAt,
+          firstSeenAt: Number.isFinite(Number(v.firstSeenAt)) && Number(v.firstSeenAt) > 0 ? Number(v.firstSeenAt) : seenAt,
+          confirmCount: Number.isFinite(Number(v.confirmCount)) && Number(v.confirmCount) > 0 ? Number(v.confirmCount) : 1,
+          fromInpatientRoom: String(v.fromInpatientRoom || '').trim() || undefined,
+          missingPolls: Number.isFinite(Number(v.missingPolls)) && Number(v.missingPolls) >= 0 ? Number(v.missingPolls) : 0,
+          simultaneousInpatient: Boolean(v.simultaneousInpatient),
           physician: String(v.physician || '').trim(),
           contractor: String(v.contractor || '').trim(),
         };
@@ -358,13 +370,24 @@ export function detectOrToRoomTransfersFromRows(
   rows: any[],
   prevSightings: unknown,
   nowMs: number = Date.now(),
-  ttlMs: number = ROLLING_DEDUP_TTL_MS,
+  ttlMs: number = OR_SIGHTING_TTL_MS,
   prevRows?: any[],
+  minSameRoomDwellMs: number = SAME_ROOM_OR_MIN_DWELL_MS,
 ): {
   transfers: OrTransferCandidate[];
   updatedSightings: Record<string, OrSightingEntry>;
 } {
   const sightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
+
+  // Track previous inpatient rooms so we know each patient's pre-OR room for bounce-back protection
+  const prevInpatientRoomByKey = new Map<string, string>();
+  for (const rawPrev of prevRows || []) {
+    const rec = parseRawRow(rawPrev);
+    if (!rec || isOrOrRecoveryBed(rec.bed) || isCompanionBed(rec.bed)) continue;
+    const normName = normalizeNameForKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (pKey && pKey !== 'name:') prevInpatientRoomByKey.set(pKey, rec.bed);
+  }
 
   // Seed OR/Recovery sightings from state/occupancy.previous first so any patient who moved
   // OR -> Room between two bridge syncs before the 3-minute cron tick is still caught!
@@ -380,6 +403,11 @@ export function detectOrToRoomTransfersFromRows(
         mrn: rec.cleanMrn || rec.mrn,
         orRoom: rec.bed,
         seenAt: nowMs,
+        firstSeenAt: nowMs,
+        confirmCount: 1,
+        fromInpatientRoom: prevInpatientRoomByKey.get(pKey),
+        missingPolls: 0,
+        simultaneousInpatient: prevInpatientRoomByKey.has(pKey),
         physician: rec.physician,
         contractor: rec.contractor,
       };
@@ -388,6 +416,15 @@ export function detectOrToRoomTransfersFromRows(
   const currentOrKeys = new Set<string>();
   const currentOrNormNames = new Set<string>();
   const currentDestByKey = new Map<string, ParsedRawRow>();
+
+  // First pass: collect current destination beds so we know when an OR sighting is simultaneous
+  for (const rawRow of rows || []) {
+    const rec = parseRawRow(rawRow);
+    if (!rec || isOrOrRecoveryBed(rec.bed) || isCompanionBed(rec.bed)) continue;
+    const normName = normalizeNameForKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (pKey && pKey !== 'name:') currentDestByKey.set(pKey, rec);
+  }
 
   for (const rawRow of rows || []) {
     const rec = parseRawRow(rawRow);
@@ -402,19 +439,27 @@ export function detectOrToRoomTransfersFromRows(
       const existing = sightings[pKey];
       const preservedOrRoom =
         existing && isOperatingRoomBed(existing.orRoom) ? existing.orRoom : rec.bed;
+      const fromRoom =
+        existing?.fromInpatientRoom ||
+        prevInpatientRoomByKey.get(pKey) ||
+        currentDestByKey.get(pKey)?.bed;
       sightings[pKey] = {
         name: rec.name,
         mrn: rec.cleanMrn || rec.mrn,
         orRoom: preservedOrRoom || rec.bed,
         seenAt: nowMs,
+        firstSeenAt: existing?.firstSeenAt ?? nowMs,
+        confirmCount: (existing?.confirmCount ?? 0) + 1,
+        fromInpatientRoom: fromRoom,
+        missingPolls: 0,
+        simultaneousInpatient: existing
+          ? Boolean(existing.simultaneousInpatient && currentDestByKey.has(pKey))
+          : currentDestByKey.has(pKey),
         physician: rec.physician,
         contractor: rec.contractor,
       };
       continue;
     }
-
-    if (isCompanionBed(rec.bed)) continue;
-    currentDestByKey.set(pKey, rec);
   }
 
   const transfers: OrTransferCandidate[] = [];
@@ -438,6 +483,22 @@ export function detectOrToRoomTransfersFromRows(
     }
 
     if (matched) {
+      // Same-room bounce-back guard: suppress noisy return to exact original room
+      // if the OR sighting was brief (< minSameRoomDwellMs) and only seen once.
+      const prevOrigRoom = normalizeRoomForKey(sInfo.fromInpatientRoom);
+      const destNormRoom = normalizeRoomForKey(matched.bed);
+      const dwellMs = Math.max(0, nowMs - (sInfo.firstSeenAt ?? sInfo.seenAt));
+      const isBriefSameRoomBounce =
+        Boolean(prevOrigRoom && destNormRoom && prevOrigRoom === destNormRoom) &&
+        minSameRoomDwellMs > 0 &&
+        dwellMs < minSameRoomDwellMs &&
+        (sInfo.confirmCount ?? 1) < 2;
+
+      if (isBriefSameRoomBounce) {
+        keysToRemove.push(sKey);
+        continue;
+      }
+
       transfers.push({
         name: matched.name || sInfo.name,
         mrn: matched.cleanMrn || matched.mrn || sCleanMrn,
@@ -702,6 +763,74 @@ async function sendViaGreenApi(
   return anyOk;
 }
 
+async function claimAtomicOrLock(
+  supabaseUrl: string,
+  sbHeaders: Record<string, string>,
+  lockPath: string,
+  nowMs: number,
+  ttlMs: number,
+  fetchFn: typeof fetch,
+): Promise<boolean> {
+  const nowIso = new Date(nowMs).toISOString();
+  const payload = {
+    path: lockPath,
+    data: { claimedAt: nowMs, expiresAt: nowMs + Math.max(60_000, ttlMs) },
+    updated_at: nowIso,
+  };
+  const insertLock = () =>
+    fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes`, {
+      method: 'POST',
+      headers: { ...sbHeaders, Prefer: 'return=minimal' },
+      body: JSON.stringify(payload),
+    });
+
+  const res = await insertLock();
+  if (res.ok) return true;
+  if (res.status !== 409) return false;
+
+  // Lock row already exists — check if expired
+  try {
+    const chk = await fetchFn(
+      `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.${encodeURIComponent(lockPath)}&select=data,updated_at`,
+      { method: 'GET', headers: sbHeaders },
+    );
+    if (!chk.ok) return false;
+    const rows = (await chk.json()) as Array<{ data?: any; updated_at?: string }>;
+    const existing = rows?.[0];
+    const exp = Number(existing?.data?.expiresAt || 0);
+    if (Number.isFinite(exp) && exp > nowMs) {
+      return false;
+    }
+    const delQuery = existing?.updated_at
+      ? `path=eq.${encodeURIComponent(lockPath)}&updated_at=eq.${encodeURIComponent(existing.updated_at)}`
+      : `path=eq.${encodeURIComponent(lockPath)}`;
+    await fetchFn(`${supabaseUrl}/rest/v1/rtdb_nodes?${delQuery}`, {
+      method: 'DELETE',
+      headers: sbHeaders,
+    });
+    const retry = await insertLock();
+    return retry.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function releaseAtomicOrLock(
+  supabaseUrl: string,
+  sbHeaders: Record<string, string>,
+  lockPath: string,
+  fetchFn: typeof fetch,
+): Promise<void> {
+  try {
+    await fetchFn(
+      `${supabaseUrl}/rest/v1/rtdb_nodes?path=eq.${encodeURIComponent(lockPath)}`,
+      { method: 'DELETE', headers: sbHeaders },
+    );
+  } catch {
+    // Non-fatal
+  }
+}
+
 export async function runOrTransferCheck(
   env: OrTransferCheckEnv,
   options?: { fetchFn?: typeof fetch; nowMs?: number; force?: boolean },
@@ -877,12 +1006,12 @@ export async function runOrTransferCheck(
   const storedDayKey = String(monitorData.dayKey || '').trim();
   const isRolledDay = Boolean(storedDayKey && storedDayKey < activeDayKey);
 
-  const prevSightings = pruneOrSightings(monitorData.orRecentSightings, nowMs);
+  const prevSightings = pruneOrSightings(monitorData.orRecentSightings, nowMs, OR_SIGHTING_TTL_MS);
   const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(
     rows,
     prevSightings,
     nowMs,
-    ROLLING_DEDUP_TTL_MS,
+    OR_SIGHTING_TTL_MS,
     prevRows,
   );
   const sightingsChanged = JSON.stringify(prevSightings) !== JSON.stringify(updatedSightings);
@@ -992,7 +1121,28 @@ export async function runOrTransferCheck(
         const currentPaused = Boolean(monitorData.orTransferAutomationPaused) || paused;
         const cairoTime = formatCairoTime(new Date(nowMs));
 
-        // Atomically claim dual keys in dedicated state/or_transfer_monitor before sending
+        // Atomically claim insert-only lock rows in rtdb_nodes before sending via direct Green API
+        const acquiredLocks: string[] = [];
+        let lockConflict = false;
+        if (enabled && !currentPaused && !dryRun) {
+          for (const k of keys) {
+            const lp = `locks/or_transfer/${k}`;
+            const won = await claimAtomicOrLock(supabaseUrl, sbHeaders, lp, nowMs, ROLLING_DEDUP_TTL_MS, fetchFn);
+            if (!won) {
+              lockConflict = true;
+              break;
+            }
+            acquiredLocks.push(lp);
+          }
+          if (lockConflict) {
+            for (const lp of acquiredLocks) {
+              await releaseAtomicOrLock(supabaseUrl, sbHeaders, lp, fetchFn);
+            }
+            continue;
+          }
+        }
+
+        // Claim dual keys in dedicated state/or_transfer_monitor before sending
         const claimedMap: Record<string, number> = { ...notifiedMap };
         for (const k of keys) claimedMap[k] = nowMs;
         const nowIso = new Date(nowMs).toISOString();
@@ -1006,6 +1156,9 @@ export async function runOrTransferCheck(
           }),
         });
         if (!claimUpsert.ok) {
+          for (const lp of acquiredLocks) {
+            await releaseAtomicOrLock(supabaseUrl, sbHeaders, lp, fetchFn);
+          }
           failedTransfers++;
           lastError = `claim_upsert_http_${claimUpsert.status}`;
           continue;
@@ -1027,6 +1180,9 @@ export async function runOrTransferCheck(
           const message = formatOrTransferMessage(t, cairoTime);
           const ok = await sendViaGreenApi(env, message, groups, fetchFn);
           if (!ok) {
+            for (const lp of acquiredLocks) {
+              await releaseAtomicOrLock(supabaseUrl, sbHeaders, lp, fetchFn);
+            }
             failedTransfers++;
             lastError = `${lastError ? `${lastError}; ` : ''}direct_green_api_failed`;
             for (const k of keys) delete notifiedMap[k];
