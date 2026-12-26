@@ -453,4 +453,27 @@ describe('elite-occu-gateway /api/whatsapp/or-transfer-check', () => {
     expect(lockRes.sentTransfers).toBe(0);
     expect(lockState.greenApiMessages).toHaveLength(0);
   });
+
+  it('normalizes ICU Bed 5 and ICU 5 identically without colliding distinct beds and expires burst keys after 10m', async () => {
+    const { normalizeRoomForKey, buildOrTransferDedupKeys, pruneRollingDedupMap, ROLLING_DEDUP_TTL_MS } = await import(
+      '../../functions/api/whatsapp/or-transfer-check'
+    );
+
+    expect(normalizeRoomForKey('ICU Bed 5')).toBe('icu 5');
+    expect(normalizeRoomForKey('ICU 5')).toBe('icu 5');
+    expect(normalizeRoomForKey('ICU - 05')).toBe('icu 5');
+    expect(normalizeRoomForKey('ICU 5')).not.toBe(normalizeRoomForKey('ICU 6'));
+    expect(normalizeRoomForKey('ICU Bed 5')).not.toBe(normalizeRoomForKey('SICU Bed 5'));
+    expect(normalizeRoomForKey('Room 301 A')).not.toBe(normalizeRoomForKey('Room 301 B'));
+
+    const k1 = buildOrTransferDedupKeys({ mrn: '276481', name: 'عمر احمد موسي قاسم', toRoom: 'ICU 5', direction: 'or_to_room' });
+    const k2 = buildOrTransferDedupKeys({ mrn: '276481', name: 'عمر احمد موسي قاسم', toRoom: 'ICU Bed 5', direction: 'or_to_room' });
+    expect(k1).toEqual(k2);
+
+    const t0 = Date.UTC(2026, 11, 26, 16, 38, 0);
+    const map: Record<string, number> = Object.fromEntries(k1.map((k) => [k, t0]));
+    const after11m = pruneRollingDedupMap(map, t0 + 11 * 60 * 1000, ROLLING_DEDUP_TTL_MS);
+    expect(Object.keys(after11m).some((k) => k.startsWith('burst:'))).toBe(false);
+    expect(Object.keys(after11m)).toContain('mrn:276481->room:icu 5');
+  });
 });

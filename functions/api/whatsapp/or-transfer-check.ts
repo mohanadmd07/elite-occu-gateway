@@ -176,11 +176,15 @@ export function classifyOrDestinationRoom(room?: string | null): OrTransferRoomT
   return 'Ordinary Room';
 }
 
-function normalizeRoomForKey(room?: string | null): string {
+export function normalizeRoomForKey(room?: string | null): string {
   return String(room || '')
     .trim()
     .toLowerCase()
-    .replace(/^(room|غرفة|غرفه|سرير|bed)\s*/i, '')
+    .replace(/[-/_#]+/g, ' ')
+    .replace(/([a-z\u0600-\u06FF])(\d)/gi, '$1 $2')
+    .replace(/(\d)([a-z\u0600-\u06FF])/gi, '$1 $2')
+    .replace(/(^|\s)(?:room|bed|no\.?|غرفة|غرفه|سرير)(?=\s|$)/gi, '$1')
+    .replace(/\b0+(\d+)\b/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -216,25 +220,37 @@ export function buildOrTransferDedupKeys(candidate: {
   const prefix = isRoomToOr ? 'to_or:' : '';
   const targetLabel = isRoomToOr ? 'or' : 'room';
   const keys: string[] = [];
+  const dirTag: OrTransferDirection = isRoomToOr ? 'room_to_or' : 'or_to_room';
   const mrnDigits = cleanMrnDigits(candidate.mrn);
-  if (mrnDigits) keys.push(`${prefix}mrn:${mrnDigits}->${targetLabel}:${normRoom}`);
+  if (mrnDigits) {
+    keys.push(`${prefix}mrn:${mrnDigits}->${targetLabel}:${normRoom}`);
+    keys.push(`burst:mrn:${mrnDigits}->${dirTag}`);
+  }
   const normName = normalizeNameForKey(candidate.name);
-  if (normName) keys.push(`${prefix}name:${normName}->${targetLabel}:${normRoom}`);
+  if (normName) {
+    keys.push(`${prefix}name:${normName}->${targetLabel}:${normRoom}`);
+    keys.push(`burst:name:${normName}->${dirTag}`);
+  }
   return Array.from(new Set(keys));
 }
+
+const BURST_KEY_MAX_TTL_MS = 10 * 60 * 1000;
 
 export function pruneRollingDedupMap(
   rawMap: unknown,
   nowMs: number = Date.now(),
   ttlMs: number = ROLLING_DEDUP_TTL_MS,
 ): Record<string, number> {
-  const cutoff = nowMs - Math.max(0, ttlMs);
+  const safeTtlMs = Math.max(0, ttlMs);
+  const cutoff = nowMs - safeTtlMs;
+  const burstCutoff = nowMs - Math.min(safeTtlMs, BURST_KEY_MAX_TTL_MS);
   const result: Record<string, number> = {};
   if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
     for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
       const key = String(k || '').trim();
       const ts = typeof v === 'number' ? v : Number(v);
-      if (key && Number.isFinite(ts) && ts >= cutoff) {
+      const effectiveCutoff = key.startsWith('burst:') ? burstCutoff : cutoff;
+      if (key && Number.isFinite(ts) && ts >= effectiveCutoff) {
         result[key] = ts;
       }
     }
