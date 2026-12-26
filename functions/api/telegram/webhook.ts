@@ -16,7 +16,7 @@ type PagesFunction<E = unknown> = (
 
 const DEFAULT_PRIMARY_URL = 'https://elite-occu.vercel.app';
 const DEFAULT_MIRROR_URL = 'https://elite-occu-mirror.vercel.app';
-const DEFAULT_WEBHOOK_TIMEOUT_MS = 8_000;
+const DEFAULT_WEBHOOK_TIMEOUT_MS = 25_000;
 
 function normalizeBaseUrl(raw: string | undefined, fallback: string): string {
   const cleaned = (raw || '').trim().replace(/\/+$/, '');
