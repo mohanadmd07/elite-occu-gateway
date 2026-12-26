@@ -109,6 +109,31 @@ function resolveForwardWebhookUrl(env: Env): string {
   return DEFAULT_FORWARD_WEBHOOK_URL;
 }
 
+const DEFAULT_HOSPITAL_WEBHOOK_TIMEOUT_MS = 8_000;
+const DEFAULT_FANOUT_TIMEOUT_MS = 5_000;
+
+function shouldFailoverStatus(status: number): boolean {
+  return status >= 500 || status === 429;
+}
+
+async function fetchWithTimeout(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetchImpl(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function forwardToExistingWebhook(
   forwardUrl: string,
   rawBody: string,
@@ -123,11 +148,16 @@ async function forwardToExistingWebhook(
   if (authHeader) headers['authorization'] = authHeader;
 
   try {
-    const res = await fetchImpl(forwardUrl, {
-      method: 'POST',
-      headers,
-      body: rawBody,
-    });
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      forwardUrl,
+      {
+        method: 'POST',
+        headers,
+        body: rawBody,
+      },
+      DEFAULT_FANOUT_TIMEOUT_MS
+    );
     const bodyText = await res.text().catch(() => '');
     return {
       ok: res.ok,
@@ -248,15 +278,29 @@ export async function handleVipWebhookPost(
   }> => {
     // 1. Forward to Primary first
     try {
-      const primaryRes = await fetchImpl(`${primaryUrl}/api/whatsapp/vip-group-webhook`, {
-        method: 'POST',
-        headers: forwardHeaders,
-        body: rawBody,
-      });
+      const primaryRes = await fetchWithTimeout(
+        fetchImpl,
+        `${primaryUrl}/api/whatsapp/vip-group-webhook`,
+        {
+          method: 'POST',
+          headers: forwardHeaders,
+          body: rawBody,
+        },
+        DEFAULT_HOSPITAL_WEBHOOK_TIMEOUT_MS
+      );
       if (primaryRes.ok) {
         await persistState('primary');
         return {
           ok: true,
+          status: primaryRes.status,
+          bodyText: await primaryRes.text(),
+          contentType: primaryRes.headers.get('Content-Type') || 'application/json',
+          servedBy: 'primary',
+        };
+      }
+      if (!shouldFailoverStatus(primaryRes.status)) {
+        return {
+          ok: false,
           status: primaryRes.status,
           bodyText: await primaryRes.text(),
           contentType: primaryRes.headers.get('Content-Type') || 'application/json',
@@ -271,11 +315,16 @@ export async function handleVipWebhookPost(
 
     // 2. Fail over to Mirror
     try {
-      const mirrorRes = await fetchImpl(`${mirrorUrl}/api/whatsapp/vip-group-webhook`, {
-        method: 'POST',
-        headers: forwardHeaders,
-        body: rawBody,
-      });
+      const mirrorRes = await fetchWithTimeout(
+        fetchImpl,
+        `${mirrorUrl}/api/whatsapp/vip-group-webhook`,
+        {
+          method: 'POST',
+          headers: forwardHeaders,
+          body: rawBody,
+        },
+        DEFAULT_HOSPITAL_WEBHOOK_TIMEOUT_MS
+      );
       if (mirrorRes.ok) {
         await persistState('mirror');
       }
@@ -299,11 +348,12 @@ export async function handleVipWebhookPost(
     }
   };
 
-  // Run Hospital VIP detection and existing app webhook in parallel — independent failure isolation
+  // Run Hospital VIP detection and existing app webhook in parallel — independent failure isolation.
+  // Never mask a failed VIP/DAMA hospital delivery as HTTP 200 so Green API retries instead of silently dropping it.
   const [hospitalRes, existingRes] = await Promise.all([forwardToHospital(), existingAppPromise]);
 
   return new Response(hospitalRes.bodyText, {
-    status: hospitalRes.ok ? hospitalRes.status : existingRes?.ok ? 200 : hospitalRes.status,
+    status: hospitalRes.status,
     headers: {
       'Content-Type': hospitalRes.contentType,
       'x-vip-served-by': hospitalRes.servedBy,

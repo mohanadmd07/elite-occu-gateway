@@ -40,6 +40,7 @@ type PagesFunction<E = unknown> = (
 ) => Response | Promise<Response>;
 
 export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
+export type OrTransferDirection = 'or_to_room' | 'room_to_or';
 
 export interface OrSightingEntry {
   name: string;
@@ -60,7 +61,8 @@ export interface OrTransferCandidate {
   mrn: string;
   fromRoom: string;
   toRoom: string;
-  roomType: OrTransferRoomType;
+  roomType?: OrTransferRoomType;
+  direction?: OrTransferDirection;
   physician: string;
   contractor: string;
 }
@@ -206,14 +208,18 @@ export function buildOrTransferDedupKeys(candidate: {
   mrn?: string | null;
   name?: string | null;
   toRoom?: string | null;
+  direction?: OrTransferDirection | null;
 }): string[] {
   const normRoom = normalizeRoomForKey(candidate.toRoom);
   if (!normRoom) return [];
+  const isRoomToOr = candidate.direction === 'room_to_or';
+  const prefix = isRoomToOr ? 'to_or:' : '';
+  const targetLabel = isRoomToOr ? 'or' : 'room';
   const keys: string[] = [];
   const mrnDigits = cleanMrnDigits(candidate.mrn);
-  if (mrnDigits) keys.push(`mrn:${mrnDigits}->room:${normRoom}`);
+  if (mrnDigits) keys.push(`${prefix}mrn:${mrnDigits}->${targetLabel}:${normRoom}`);
   const normName = normalizeNameForKey(candidate.name);
-  if (normName) keys.push(`name:${normName}->room:${normRoom}`);
+  if (normName) keys.push(`${prefix}name:${normName}->${targetLabel}:${normRoom}`);
   return Array.from(new Set(keys));
 }
 
@@ -730,6 +736,126 @@ async function dispatchTransfersToVercel(
   };
 }
 
+const DEFAULT_OR_WORKER_FETCH_TIMEOUT_MS = 8_000;
+
+function wrapFetchWithTimeout(
+  baseFetch: typeof fetch,
+  timeoutMs: number = DEFAULT_OR_WORKER_FETCH_TIMEOUT_MS,
+): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    if (init?.signal || typeof AbortController === 'undefined') {
+      return baseFetch(input, init);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await baseFetch(input, { ...(init || {}), signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }) as typeof fetch;
+}
+
+/**
+ * Detects patients moving FROM an inpatient room/ICU INTO an Operating Room / Recovery bed.
+ * Mirrors server/orTransferNotifier.ts detectRoomToOrTransfersFromRows; Vercel filters for VIPs.
+ */
+export function detectRoomToOrTransfersFromRows(
+  rows: any[],
+  prevSightings: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = OR_SIGHTING_TTL_MS,
+  prevRows?: any[],
+): OrTransferCandidate[] {
+  const existingSightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
+  const prevOrKeys = new Set<string>(Object.keys(existingSightings));
+  const prevOrNormNames = new Set<string>(
+    Object.values(existingSightings).map((s) => normalizeNameForKey(s.name)).filter(Boolean),
+  );
+  const prevInpatientByKey = new Map<string, ReturnType<typeof parseRawRow>>();
+
+  for (const rawPrev of prevRows || []) {
+    const rec = parseRawRow(rawPrev);
+    if (!rec) continue;
+    const normName = normalizeNameForKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:') continue;
+    if (isOrOrRecoveryBed(rec.bed)) {
+      prevOrKeys.add(pKey);
+      if (normName) prevOrNormNames.add(normName);
+      continue;
+    }
+    if (isCompanionBed(rec.bed)) continue;
+    prevInpatientByKey.set(pKey, rec);
+  }
+
+  const currentInpatientKeys = new Set<string>();
+  const currentInpatientNormNames = new Set<string>();
+  for (const rawRow of rows || []) {
+    const rec = parseRawRow(rawRow);
+    if (!rec || isOrOrRecoveryBed(rec.bed) || isCompanionBed(rec.bed)) continue;
+    const normName = normalizeNameForKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (pKey && pKey !== 'name:') currentInpatientKeys.add(pKey);
+    if (normName) currentInpatientNormNames.add(normName);
+  }
+
+  const transfers: OrTransferCandidate[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const rawRow of rows || []) {
+    const rec = parseRawRow(rawRow);
+    if (!rec || !isOrOrRecoveryBed(rec.bed)) continue;
+    const normName = normalizeNameForKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:' || seenKeys.has(pKey)) continue;
+
+    const existingSighting = existingSightings[pKey];
+    const hasSimultaneousInpatient =
+      currentInpatientKeys.has(pKey) || Boolean(normName && currentInpatientNormNames.has(normName));
+    const wasDeferredSimultaneous = Boolean(
+      existingSighting &&
+      existingSighting.simultaneousInpatient &&
+      (existingSighting.confirmCount ?? 1) === 1,
+    );
+
+    if (!wasDeferredSimultaneous && (prevOrKeys.has(pKey) || (normName && prevOrNormNames.has(normName)))) {
+      continue;
+    }
+    if (hasSimultaneousInpatient && !wasDeferredSimultaneous) {
+      continue;
+    }
+
+    let prevRec = prevInpatientByKey.get(pKey) || null;
+    if (!prevRec && normName) {
+      for (const candidatePrev of prevInpatientByKey.values()) {
+        if (!candidatePrev) continue;
+        if (rec.cleanMrn && candidatePrev.cleanMrn && rec.cleanMrn !== candidatePrev.cleanMrn) continue;
+        if (normalizeNameForKey(candidatePrev.name) === normName) {
+          prevRec = candidatePrev;
+          break;
+        }
+      }
+    }
+
+    const fromRoom = prevRec?.bed || existingSighting?.fromInpatientRoom || '';
+    if (fromRoom && !isOrOrRecoveryBed(fromRoom) && !isCompanionBed(fromRoom)) {
+      seenKeys.add(pKey);
+      transfers.push({
+        name: rec.name || prevRec?.name || existingSighting?.name || '',
+        mrn: rec.cleanMrn || rec.mrn || prevRec?.cleanMrn || prevRec?.mrn || existingSighting?.mrn || '',
+        fromRoom,
+        toRoom: rec.bed,
+        direction: 'room_to_or',
+        physician: rec.physician || prevRec?.physician || existingSighting?.physician || '',
+        contractor: rec.contractor || prevRec?.contractor || existingSighting?.contractor || '',
+      });
+    }
+  }
+
+  return transfers;
+}
+
 function isGreenApiConfigured(env: OrTransferCheckEnv): boolean {
   return Boolean(
     String(env.GREEN_API_INSTANCE_ID || '').trim() &&
@@ -837,7 +963,10 @@ export async function runOrTransferCheck(
   env: OrTransferCheckEnv,
   options?: { fetchFn?: typeof fetch; nowMs?: number; force?: boolean },
 ): Promise<OrTransferRunSummary> {
-  const fetchFn = options?.fetchFn || globalThis.fetch;
+  const fetchFn = wrapFetchWithTimeout(
+    options?.fetchFn || globalThis.fetch,
+    DEFAULT_OR_WORKER_FETCH_TIMEOUT_MS,
+  );
   const nowMs = options?.nowMs ?? Date.now();
   const supabaseUrl = String(env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const supabaseKey = String(env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -1009,13 +1138,21 @@ export async function runOrTransferCheck(
   const isRolledDay = Boolean(storedDayKey && storedDayKey < activeDayKey);
 
   const prevSightings = pruneOrSightings(monitorData.orRecentSightings, nowMs, OR_SIGHTING_TTL_MS);
-  const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(
+  const { transfers: orToRoomTransfers, updatedSightings } = detectOrToRoomTransfersFromRows(
     rows,
     prevSightings,
     nowMs,
     OR_SIGHTING_TTL_MS,
     prevRows,
   );
+  const roomToOrTransfers = detectRoomToOrTransfersFromRows(
+    rows,
+    prevSightings,
+    nowMs,
+    OR_SIGHTING_TTL_MS,
+    prevRows,
+  );
+  const transfers: OrTransferCandidate[] = [...orToRoomTransfers, ...roomToOrTransfers];
   const sightingsChanged = JSON.stringify(prevSightings) !== JSON.stringify(updatedSightings);
 
   const enabled = isEnabled(env);
@@ -1048,7 +1185,11 @@ export async function runOrTransferCheck(
     Boolean(occUpdatedAt && monitorData.orWorkerLastOccUpdatedAt !== occUpdatedAt);
 
   const pendingTransfers = transfers.filter((t) => {
-    if (isCompanionBed(t.toRoom) || isOrOrRecoveryBed(t.toRoom)) return false;
+    if (t.direction === 'room_to_or') {
+      if (isCompanionBed(t.fromRoom) || !isOrOrRecoveryBed(t.toRoom)) return false;
+    } else if (isCompanionBed(t.toRoom) || isOrOrRecoveryBed(t.toRoom)) {
+      return false;
+    }
     const keys = buildOrTransferDedupKeys(t);
     return keys.length > 0 && !keys.some((k) => k in notifiedMap);
   });
@@ -1096,13 +1237,15 @@ export async function runOrTransferCheck(
   }
 
   // Fallback path: local handling for paused/dry-run, or direct Green API backup if both Vercel nodes failed
-  if (!handledByVercel && pendingTransfers.length > 0) {
+  // (Only or_to_room transfers are sent via direct Green API fallback; room_to_or VIP filtering is owned by Vercel.)
+  const fallbackTransfers = pendingTransfers.filter((t) => t.direction !== 'room_to_or');
+  if (!handledByVercel && fallbackTransfers.length > 0) {
     const canFallbackGreenApi = !enabled || paused || dryRun || isGreenApiConfigured(env);
     if (!canFallbackGreenApi) {
-      failedTransfers = pendingTransfers.length;
+      failedTransfers = fallbackTransfers.length;
       lastError = `${lastError ? `${lastError}; ` : ''}green_api_not_configured_on_gateway`;
     } else {
-      for (const t of pendingTransfers) {
+      for (const t of fallbackTransfers) {
         const keys = buildOrTransferDedupKeys(t);
         if (keys.length === 0 || keys.some((k) => k in notifiedMap)) continue;
 

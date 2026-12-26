@@ -1,6 +1,7 @@
 export interface Env {
   PRIMARY_URL?: string;
   MIRROR_URL?: string;
+  WEBHOOK_TIMEOUT_MS?: string;
 }
 
 interface PagesEventContext<E = unknown> {
@@ -15,24 +16,37 @@ type PagesFunction<E = unknown> = (
 
 const DEFAULT_PRIMARY_URL = 'https://elite-occu.vercel.app';
 const DEFAULT_MIRROR_URL = 'https://elite-occu-mirror.vercel.app';
+const DEFAULT_WEBHOOK_TIMEOUT_MS = 8_000;
 
 function normalizeBaseUrl(raw: string | undefined, fallback: string): string {
   const cleaned = (raw || '').trim().replace(/\/+$/, '');
   return cleaned || fallback;
 }
 
+function shouldFailoverStatus(status: number): boolean {
+  return status >= 500 || status === 429;
+}
+
 async function forwardToNode(
   baseUrl: string,
   rawBody: string,
   headers: Record<string, string>,
-  fetchImpl: typeof fetch
+  fetchImpl: typeof fetch,
+  timeoutMs: number
 ): Promise<Response> {
   const targetUrl = `${baseUrl}/api/telegram/webhook`;
-  return fetchImpl(targetUrl, {
-    method: 'POST',
-    headers,
-    body: rawBody,
-  });
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetchImpl(targetUrl, {
+      method: 'POST',
+      headers,
+      body: rawBody,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function proxyTelegramWebhook(
@@ -42,6 +56,8 @@ export async function proxyTelegramWebhook(
 ): Promise<Response> {
   const primaryUrl = normalizeBaseUrl(env?.PRIMARY_URL, DEFAULT_PRIMARY_URL);
   const mirrorUrl = normalizeBaseUrl(env?.MIRROR_URL, DEFAULT_MIRROR_URL);
+  const parsedTimeout = Number(env?.WEBHOOK_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_WEBHOOK_TIMEOUT_MS;
 
   const rawBody = await request.text();
   const forwardHeaders: Record<string, string> = {
@@ -56,8 +72,8 @@ export async function proxyTelegramWebhook(
 
   // 1. Try Primary first
   try {
-    const primaryRes = await forwardToNode(primaryUrl, rawBody, forwardHeaders, fetchImpl);
-    if (primaryRes.ok) {
+    const primaryRes = await forwardToNode(primaryUrl, rawBody, forwardHeaders, fetchImpl, timeoutMs);
+    if (primaryRes.ok || !shouldFailoverStatus(primaryRes.status)) {
       return new Response(await primaryRes.text(), {
         status: primaryRes.status,
         headers: {
@@ -76,7 +92,7 @@ export async function proxyTelegramWebhook(
 
   // 2. Fail over to Mirror
   try {
-    const mirrorRes = await forwardToNode(mirrorUrl, rawBody, forwardHeaders, fetchImpl);
+    const mirrorRes = await forwardToNode(mirrorUrl, rawBody, forwardHeaders, fetchImpl, timeoutMs);
     return new Response(await mirrorRes.text(), {
       status: mirrorRes.status,
       headers: {
