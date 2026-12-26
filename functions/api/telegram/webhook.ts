@@ -16,7 +16,7 @@ type PagesFunction<E = unknown> = (
 
 const DEFAULT_PRIMARY_URL = 'https://elite-occu.vercel.app';
 const DEFAULT_MIRROR_URL = 'https://elite-occu-mirror.vercel.app';
-const DEFAULT_WEBHOOK_TIMEOUT_MS = 25_000;
+const DEFAULT_WEBHOOK_TIMEOUT_MS = 45_000;
 
 function normalizeBaseUrl(raw: string | undefined, fallback: string): string {
   const cleaned = (raw || '').trim().replace(/\/+$/, '');
@@ -33,17 +33,32 @@ async function forwardToNode(
   headers: Record<string, string>,
   fetchImpl: typeof fetch,
   timeoutMs: number
-): Promise<Response> {
+): Promise<{ response?: Response; timedOut: boolean; error?: string }> {
   const targetUrl = `${baseUrl}/api/telegram/webhook`;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let timedOut = false;
+  const timer = controller
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : null;
   try {
-    return await fetchImpl(targetUrl, {
+    const response = await fetchImpl(targetUrl, {
       method: 'POST',
       headers,
       body: rawBody,
       ...(controller ? { signal: controller.signal } : {}),
     });
+    return { response, timedOut: false };
+  } catch (err: unknown) {
+    const isAbort =
+      timedOut ||
+      (err instanceof Error && err.name === 'AbortError');
+    return {
+      timedOut: isAbort,
+      error: err instanceof Error ? err.message : String(err),
+    };
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -71,8 +86,9 @@ export async function proxyTelegramWebhook(
   }
 
   // 1. Try Primary first
-  try {
-    const primaryRes = await forwardToNode(primaryUrl, rawBody, forwardHeaders, fetchImpl, timeoutMs);
+  const primaryAttempt = await forwardToNode(primaryUrl, rawBody, forwardHeaders, fetchImpl, timeoutMs);
+  if (primaryAttempt.response) {
+    const primaryRes = primaryAttempt.response;
     if (primaryRes.ok || !shouldFailoverStatus(primaryRes.status)) {
       return new Response(await primaryRes.text(), {
         status: primaryRes.status,
@@ -85,14 +101,32 @@ export async function proxyTelegramWebhook(
     console.warn(
       `[Telegram Gateway] Primary returned HTTP ${primaryRes.status}, failing over to mirror...`
     );
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[Telegram Gateway] Primary unreachable (${msg}), failing over to mirror...`);
+  } else if (primaryAttempt.timedOut) {
+    // Primary already accepted the request and may still be finishing/replying (Vercel maxDuration=60s).
+    // Never replay onto Mirror on timeout — return 200 so Telegram does not retry and cause duplicate replies.
+    console.warn(
+      `[Telegram Gateway] Primary timed out after ${timeoutMs}ms; skipping mirror failover to prevent duplicate reply.`
+    );
+    return new Response(
+      JSON.stringify({ ok: true, deferred: true, reason: 'primary_timeout_no_failover' }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-telegram-served-by': 'primary-timeout-deferred',
+        },
+      }
+    );
+  } else {
+    console.warn(
+      `[Telegram Gateway] Primary unreachable (${primaryAttempt.error}), failing over to mirror...`
+    );
   }
 
-  // 2. Fail over to Mirror
-  try {
-    const mirrorRes = await forwardToNode(mirrorUrl, rawBody, forwardHeaders, fetchImpl, timeoutMs);
+  // 2. Fail over to Mirror (only on pre-execution network error or retryable 5xx/429)
+  const mirrorAttempt = await forwardToNode(mirrorUrl, rawBody, forwardHeaders, fetchImpl, timeoutMs);
+  if (mirrorAttempt.response) {
+    const mirrorRes = mirrorAttempt.response;
     return new Response(await mirrorRes.text(), {
       status: mirrorRes.status,
       headers: {
@@ -100,14 +134,24 @@ export async function proxyTelegramWebhook(
         'x-telegram-served-by': 'mirror',
       },
     });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[Telegram Gateway] Both primary and mirror failed: ${msg}`);
+  }
+  if (mirrorAttempt.timedOut) {
     return new Response(
-      JSON.stringify({ ok: false, error: 'Both primary and mirror nodes are unreachable.' }),
-      { status: 502, headers: { 'Content-Type': 'application/json' } }
+      JSON.stringify({ ok: true, deferred: true, reason: 'mirror_timeout' }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-telegram-served-by': 'mirror-timeout-deferred',
+        },
+      }
     );
   }
+  console.error(`[Telegram Gateway] Both primary and mirror failed: ${mirrorAttempt.error}`);
+  return new Response(
+    JSON.stringify({ ok: false, error: 'Both primary and mirror nodes are unreachable.' }),
+    { status: 502, headers: { 'Content-Type': 'application/json' } }
+  );
 }
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {

@@ -86,6 +86,35 @@ describe('Telegram Webhook Gateway Proxy', () => {
     expect(res.headers.get('x-telegram-served-by')).toBe('mirror');
   });
 
+  it('does NOT fail over to mirror when primary times out (prevents duplicate Telegram replies)', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    });
+
+    const req = new Request('https://elite-occu-gateway.pages.dev/api/telegram/webhook', {
+      method: 'POST',
+      body: JSON.stringify({ update_id: 4, callback_query: { id: 'cq1', data: 'cc:summary' } }),
+    });
+
+    const res = await proxyTelegramWebhook(
+      req,
+      { ...env, WEBHOOK_TIMEOUT_MS: '20' },
+      fetchMock as unknown as typeof fetch
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-telegram-served-by')).toBe('primary-timeout-deferred');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = await res.json();
+    expect(body).toEqual({ ok: true, deferred: true, reason: 'primary_timeout_no_failover' });
+  });
+
   it('returns status JSON on GET', async () => {
     const res = await onRequestGet({
       request: new Request('https://elite-occu-gateway.pages.dev/api/telegram/webhook'),
